@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from typing import Optional
 
 from PySide6.QtCore import QFileSystemWatcher, QPoint, QRect, Qt, QTimer
@@ -27,9 +27,11 @@ from PySide6.QtWidgets import (
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizeGrip,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
@@ -37,9 +39,12 @@ from PySide6.QtWidgets import (
 
 from .. import win_desktop
 from ..models import Task, countdown_info
+from ..reminders import ReminderEngine
 from ..storage import ConfigStore, TaskStore
+from ..timetable import TimetableStore, WEEKDAY_NAMES_ZH, course_status
+from .dialogs import SettingsDialog, TimetableDialog
 from .theme import build_stylesheet
-from .widgets import TaskComposer, TaskRowWidget
+from .widgets import CourseRowWidget, FocusIslandWidget, TaskComposer, TaskRowWidget
 
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _OPACITY_STEPS = (0.96, 0.86, 0.74)
@@ -67,22 +72,39 @@ def create_app_icon() -> QIcon:
     return QIcon(pixmap)
 
 
+def _play_gentle_chime() -> None:
+    if sys.platform == "win32":
+        try:
+            import winsound
+
+            winsound.MessageBeep(winsound.MB_OK)
+        except Exception:
+            pass
+
+
 class FloatingDDLWindow(QWidget):
-    """Frameless, translucent, draggable Apple-style desktop schedule & DDL widget."""
+    """Frameless, translucent, draggable Apple-style desktop schedule, timetable & DDL widget."""
 
     def __init__(
         self,
         store: Optional[TaskStore] = None,
         config_store: Optional[ConfigStore] = None,
+        timetable_store: Optional[TimetableStore] = None,
         enable_tray: bool = True,
     ) -> None:
         super().__init__()
         self.store = store or TaskStore()
         self.config_store = config_store or ConfigStore(self.store.base_dir)
+        self.timetable_store = timetable_store or TimetableStore(self.store.base_dir)
         self.cfg = self.config_store.load()
+        self.reminder_engine = ReminderEngine()
+
         self._current_filter = "pending"
+        self._timetable_day_offset = 0
+        self._search_query = ""
         self._drag_offset: Optional[QPoint] = None
         self._task_rows: list[TaskRowWidget] = []
+        self._course_rows: list[CourseRowWidget] = []
         self._tray: Optional[QSystemTrayIcon] = None
         self._watcher: Optional[QFileSystemWatcher] = None
 
@@ -95,7 +117,7 @@ class FloatingDDLWindow(QWidget):
         if enable_tray:
             self._setup_tray()
 
-        self.reload_tasks()
+        self.reload_all()
         self._apply_collapsed_state()
 
     def _setup_window_flags(self) -> None:
@@ -143,12 +165,12 @@ class FloatingDDLWindow(QWidget):
         outer.addWidget(self.card)
 
         card_layout = QVBoxLayout(self.card)
-        card_layout.setContentsMargins(16, 15, 16, 15)
-        card_layout.setSpacing(11)
+        card_layout.setContentsMargins(16, 14, 16, 12)
+        card_layout.setSpacing(10)
 
         # Header
         header = QHBoxLayout()
-        header.setSpacing(8)
+        header.setSpacing(6)
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
@@ -157,7 +179,7 @@ class FloatingDDLWindow(QWidget):
         title_col.addWidget(self.date_label)
 
         title_row = QHBoxLayout()
-        title_row.setSpacing(7)
+        title_row.setSpacing(6)
         self.header_title = QLabel("日程 & DDL", self.card)
         self.header_title.setObjectName("headerTitle")
         title_row.addWidget(self.header_title)
@@ -173,6 +195,13 @@ class FloatingDDLWindow(QWidget):
         # Control buttons
         controls = QHBoxLayout()
         controls.setSpacing(2)
+
+        self.focus_btn = QPushButton("◎", self.card)
+        self.focus_btn.setObjectName("iconBtn")
+        self.focus_btn.setToolTip("打开 / 收起番茄专注计时器")
+        self.focus_btn.setCursor(Qt.PointingHandCursor)
+        self.focus_btn.clicked.connect(self.toggle_focus_island)
+        controls.addWidget(self.focus_btn)
 
         self.pin_btn = QPushButton("桌", self.card)
         self.pin_btn.setObjectName("iconBtn")
@@ -195,6 +224,13 @@ class FloatingDDLWindow(QWidget):
         self.opacity_btn.clicked.connect(self.cycle_opacity)
         controls.addWidget(self.opacity_btn)
 
+        self.settings_btn = QPushButton("⋯", self.card)
+        self.settings_btn.setObjectName("iconBtn")
+        self.settings_btn.setToolTip("提醒、课表周次与开机自启设置")
+        self.settings_btn.setCursor(Qt.PointingHandCursor)
+        self.settings_btn.clicked.connect(self.open_settings_dialog)
+        controls.addWidget(self.settings_btn)
+
         self.collapse_btn = QPushButton("−", self.card)
         self.collapse_btn.setObjectName("iconBtn")
         self.collapse_btn.setToolTip("折叠 / 展开列表")
@@ -212,6 +248,28 @@ class FloatingDDLWindow(QWidget):
         header.addLayout(controls)
         card_layout.addLayout(header)
 
+        # Dynamic Island Focus Timer
+        self.focus_island = FocusIslandWidget(
+            focus_minutes=int(self.cfg.get("focus_minutes", 25)),
+            parent=self.card,
+        )
+        self.focus_island.hide()
+        self.focus_island.session_completed.connect(self._on_focus_completed)
+        self.focus_island.closed.connect(self._on_focus_closed)
+        card_layout.addWidget(self.focus_island)
+
+        # Toast feedback banner
+        self.toast_label = QLabel(self.card)
+        self.toast_label.setObjectName("toastBanner")
+        self.toast_label.setWordWrap(True)
+        self.toast_label.hide()
+        card_layout.addWidget(self.toast_label)
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(3200)
+        self._toast_timer.timeout.connect(self.toast_label.hide)
+
         # Collapsed summary pill (only shown when collapsed)
         self.collapsed_summary = QLabel("暂无待办 DDL", self.card)
         self.collapsed_summary.setObjectName("collapsedSummary")
@@ -223,7 +281,7 @@ class FloatingDDLWindow(QWidget):
         self.body_widget = QWidget(self.card)
         body_layout = QVBoxLayout(self.body_widget)
         body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.setSpacing(10)
+        body_layout.setSpacing(9)
 
         # Segmented filter bar
         seg_track = QFrame(self.body_widget)
@@ -234,7 +292,12 @@ class FloatingDDLWindow(QWidget):
 
         self.filter_group = QButtonGroup(self)
         self.filter_buttons: dict[str, QPushButton] = {}
-        for key, label in (("pending", "待办"), ("done", "已完成"), ("all", "全部")):
+        for key, label in (
+            ("pending", "待办"),
+            ("timetable", "课表"),
+            ("done", "已完成"),
+            ("all", "全部"),
+        ):
             btn = QPushButton(label, seg_track)
             btn.setObjectName("segBtn")
             btn.setCheckable(True)
@@ -246,7 +309,48 @@ class FloatingDDLWindow(QWidget):
         self.filter_buttons["pending"].setChecked(True)
         body_layout.addWidget(seg_track)
 
-        # Scrollable task area
+        # Search bar (Ctrl+F)
+        self.search_input = QLineEdit(self.body_widget)
+        self.search_input.setObjectName("searchInput")
+        self.search_input.setPlaceholderText("搜索标题、备注或课程（Esc 关闭）…")
+        self.search_input.textChanged.connect(self._on_search_changed)
+        self.search_input.hide()
+        body_layout.addWidget(self.search_input)
+
+        # Day navigation bar (only shown on timetable tab)
+        self.day_nav_bar = QFrame(self.body_widget)
+        self.day_nav_bar.setObjectName("dayNavBar")
+        nav_layout = QHBoxLayout(self.day_nav_bar)
+        nav_layout.setContentsMargins(8, 5, 8, 5)
+        nav_layout.setSpacing(6)
+
+        prev_day_btn = QPushButton("‹", self.day_nav_bar)
+        prev_day_btn.setObjectName("iconBtn")
+        prev_day_btn.setCursor(Qt.PointingHandCursor)
+        prev_day_btn.clicked.connect(lambda: self._shift_timetable_day(-1))
+        nav_layout.addWidget(prev_day_btn)
+
+        self.day_nav_label = QLabel(self.day_nav_bar)
+        self.day_nav_label.setObjectName("dayNavLabel")
+        self.day_nav_label.setAlignment(Qt.AlignCenter)
+        nav_layout.addWidget(self.day_nav_label, 1)
+
+        today_btn = QPushButton("今日", self.day_nav_bar)
+        today_btn.setObjectName("presetBtn")
+        today_btn.setCursor(Qt.PointingHandCursor)
+        today_btn.clicked.connect(self._reset_timetable_day)
+        nav_layout.addWidget(today_btn)
+
+        next_day_btn = QPushButton("›", self.day_nav_bar)
+        next_day_btn.setObjectName("iconBtn")
+        next_day_btn.setCursor(Qt.PointingHandCursor)
+        next_day_btn.clicked.connect(lambda: self._shift_timetable_day(1))
+        nav_layout.addWidget(next_day_btn)
+
+        self.day_nav_bar.hide()
+        body_layout.addWidget(self.day_nav_bar)
+
+        # Scrollable task / timetable area
         self.scroll_area = QScrollArea(self.body_widget)
         self.scroll_area.setObjectName("taskScroll")
         self.scroll_area.setWidgetResizable(True)
@@ -271,11 +375,11 @@ class FloatingDDLWindow(QWidget):
 
         # Bottom action bar
         bottom_bar = QHBoxLayout()
-        bottom_bar.setSpacing(8)
+        bottom_bar.setSpacing(6)
         self.add_bar_btn = QPushButton("+ 添加日程 / DDL", self.body_widget)
         self.add_bar_btn.setObjectName("addBarBtn")
         self.add_bar_btn.setCursor(Qt.PointingHandCursor)
-        self.add_bar_btn.clicked.connect(self.open_add_composer)
+        self.add_bar_btn.clicked.connect(self._on_bottom_primary_action)
         bottom_bar.addWidget(self.add_bar_btn, 1)
 
         self.clear_done_btn = QPushButton("清理已完成", self.body_widget)
@@ -285,22 +389,26 @@ class FloatingDDLWindow(QWidget):
         self.clear_done_btn.hide()
         bottom_bar.addWidget(self.clear_done_btn)
 
+        self.size_grip = QSizeGrip(self.body_widget)
+        bottom_bar.addWidget(self.size_grip, 0, Qt.AlignBottom | Qt.AlignRight)
+
         body_layout.addLayout(bottom_bar)
         card_layout.addWidget(self.body_widget, 1)
 
         self._update_control_states()
 
-    @staticmethod
-    def _format_today() -> str:
+    def _format_today(self) -> str:
         now = datetime.now()
-        return f"{now.month}月{now.day}日 {_WEEKDAYS_ZH[now.weekday()]}"
+        wk = self.timetable_store.current_week_number(now.date(), self.cfg.get("semester_start"))
+        base = f"{now.month}月{now.day}日 {_WEEKDAYS_ZH[now.weekday()]}"
+        return f"{base} · 第{wk}周" if wk else base
 
     def _apply_theme(self, reload: bool = True) -> None:
         theme = self.cfg.get("theme", "light")
         self.setStyleSheet(build_stylesheet(theme))
         self.theme_btn.setText("☾" if theme == "dark" else "☀")
         if reload:
-            self.reload_tasks()
+            self.reload_all()
 
     def _update_control_states(self) -> None:
         pinned = bool(self.cfg.get("pinned", False))
@@ -313,6 +421,10 @@ class FloatingDDLWindow(QWidget):
         self.pin_btn.setProperty("active", "true" if pinned else "false")
         self.pin_btn.style().unpolish(self.pin_btn)
         self.pin_btn.style().polish(self.pin_btn)
+
+        self.focus_btn.setProperty("active", "true" if self.focus_island.isVisible() else "false")
+        self.focus_btn.style().unpolish(self.focus_btn)
+        self.focus_btn.style().polish(self.focus_btn)
 
         opacity_pct = int(round(float(self.cfg.get("opacity", 0.96)) * 100))
         self.opacity_btn.setText(f"{opacity_pct}%")
@@ -359,26 +471,38 @@ class FloatingDDLWindow(QWidget):
     def _setup_shortcuts(self) -> None:
         new_sc = QShortcut(QKeySequence("Ctrl+N"), self)
         new_sc.activated.connect(self.open_add_composer)
+        search_sc = QShortcut(QKeySequence("Ctrl+F"), self)
+        search_sc.activated.connect(self.toggle_search)
         esc_sc = QShortcut(QKeySequence("Escape"), self)
-        esc_sc.activated.connect(self._close_composer)
+        esc_sc.activated.connect(self._on_escape)
+
+    def _on_escape(self) -> None:
+        if self.composer.isVisible():
+            self._close_composer()
+        elif self.search_input.isVisible():
+            self.search_input.clear()
+            self.search_input.hide()
 
     def _setup_timers_and_watcher(self) -> None:
         self._tick_timer = QTimer(self)
-        self._tick_timer.setInterval(30_000)
+        self._tick_timer.setInterval(20_000)
         self._tick_timer.timeout.connect(self._on_tick)
         self._tick_timer.start()
 
         self._reload_debounce = QTimer(self)
         self._reload_debounce.setSingleShot(True)
         self._reload_debounce.setInterval(150)
-        self._reload_debounce.timeout.connect(self.reload_tasks)
+        self._reload_debounce.timeout.connect(self.reload_all)
 
         self._watcher = QFileSystemWatcher(self)
         self._watcher.addPath(str(self.store.base_dir))
-        if self.store.file_path.exists():
-            self._watcher.addPath(str(self.store.file_path))
+        for p in (self.store.file_path, self.timetable_store.file_path):
+            if p.exists():
+                self._watcher.addPath(str(p))
         self._watcher.directoryChanged.connect(lambda _p: self._reload_debounce.start())
         self._watcher.fileChanged.connect(lambda _p: self._reload_debounce.start())
+
+        QTimer.singleShot(3000, self._check_reminders)
 
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -386,7 +510,7 @@ class FloatingDDLWindow(QWidget):
         icon = create_app_icon()
         self.setWindowIcon(icon)
         self._tray = QSystemTrayIcon(icon, self)
-        self._tray.setToolTip("GlassDDL · 桌面日程与 DDL")
+        self._tray.setToolTip("GlassDDL · 桌面日程、课表与 DDL")
 
         menu = QMenu()
         show_act = QAction("显示 / 隐藏窗口", menu)
@@ -396,6 +520,14 @@ class FloatingDDLWindow(QWidget):
         add_act = QAction("添加日程 / DDL", menu)
         add_act.triggered.connect(self._tray_add_task)
         menu.addAction(add_act)
+
+        tt_act = QAction("导入 / 管理课表", menu)
+        tt_act.triggered.connect(self.open_timetable_dialog)
+        menu.addAction(tt_act)
+
+        focus_act = QAction("番茄专注模式", menu)
+        focus_act.triggered.connect(self.toggle_focus_island)
+        menu.addAction(focus_act)
 
         pin_act = QAction("切换置顶 / 仅贴桌面", menu)
         pin_act.triggered.connect(self.toggle_pinned)
@@ -407,6 +539,10 @@ class FloatingDDLWindow(QWidget):
             self.autostart_act.setChecked(win_desktop.is_autostart_enabled())
             self.autostart_act.triggered.connect(self._on_toggle_autostart)
             menu.addAction(self.autostart_act)
+
+        set_act = QAction("偏好设置", menu)
+        set_act.triggered.connect(self.open_settings_dialog)
+        menu.addAction(set_act)
 
         menu.addSeparator()
         quit_act = QAction("退出 GlassDDL", menu)
@@ -431,6 +567,7 @@ class FloatingDDLWindow(QWidget):
             self.hide()
         else:
             self.show()
+            self._apply_win_desktop_layer()
             self.raise_()
             self.activateWindow()
 
@@ -456,41 +593,126 @@ class FloatingDDLWindow(QWidget):
             self._tray.hide()
         QApplication.quit()
 
+    def show_toast(self, message: str) -> None:
+        """Display a transient Apple-style toast pill inside the card."""
+        self.toast_label.setText(message)
+        self.toast_label.show()
+        self._toast_timer.start()
+
+    def _notify_user(self, title: str, body: str) -> None:
+        if self.cfg.get("sound_enabled", True):
+            _play_gentle_chime()
+        if self._tray is not None and self._tray.isVisible():
+            self._tray.showMessage(title, body, QSystemTrayIcon.Information, 6000)
+        self.show_toast(f"{title}：{body}")
+
+    def _check_reminders(self) -> None:
+        if not self.cfg.get("reminders_enabled", True):
+            return
+        alerts = self.reminder_engine.check_due_alerts(
+            self.store.load(),
+            self.timetable_store.load(),
+            ddl_before_min=int(self.cfg.get("remind_before_min", 30)),
+            course_before_min=int(self.cfg.get("course_remind_min", 15)),
+            semester_start=self.cfg.get("semester_start"),
+        )
+        for alert in alerts:
+            self._notify_user(alert.title, alert.body)
+
     def _on_tick(self) -> None:
         self.date_label.setText(self._format_today())
         for row in self._task_rows:
             row.refresh_countdown()
+        for crow in self._course_rows:
+            crow.refresh_status()
+        self._check_reminders()
 
     def _set_filter(self, status: str) -> None:
         self._current_filter = status
-        self.reload_tasks()
+        if status == "timetable" and self.composer.isVisible():
+            self._close_composer()
+        self.reload_all()
+
+    def toggle_search(self) -> None:
+        if self.cfg.get("collapsed", False):
+            self.toggle_collapsed()
+        if self.search_input.isVisible():
+            self.search_input.clear()
+            self.search_input.hide()
+        else:
+            self.search_input.show()
+            self.search_input.setFocus()
+
+    def _on_search_changed(self, text: str) -> None:
+        self._search_query = text.strip().lower()
+        self.reload_all()
+
+    def _shift_timetable_day(self, delta: int) -> None:
+        self._timetable_day_offset += delta
+        self.reload_all()
+
+    def _reset_timetable_day(self) -> None:
+        self._timetable_day_offset = 0
+        self.reload_all()
 
     def reload_tasks(self) -> None:
-        """Reload tasks from disk and re-render list, counts, and collapsed summary."""
-        if self._watcher is not None and self.store.file_path.exists():
-            watch_path = str(self.store.file_path)
-            if watch_path not in self._watcher.files():
-                self._watcher.addPath(watch_path)
+        """Backward-compatible alias for ``reload_all``."""
+        self.reload_all()
+
+    def reload_all(self) -> None:
+        """Reload tasks & timetable from disk and refresh all views."""
+        if self._watcher is not None:
+            for p in (self.store.file_path, self.timetable_store.file_path):
+                if p.exists() and str(p) not in self._watcher.files():
+                    self._watcher.addPath(str(p))
+
+        self.date_label.setText(self._format_today())
 
         all_tasks = self.store.list_tasks("all")
         pending_tasks = [t for t in all_tasks if not t.completed]
         done_tasks = [t for t in all_tasks if t.completed]
 
+        today_courses = self.timetable_store.courses_for_day(
+            date.today(),
+            self.cfg.get("semester_start"),
+        )
+
         self.count_pill.setText(f"{len(pending_tasks)} 待办")
         self.filter_buttons["pending"].setText(f"待办 {len(pending_tasks)}")
+        self.filter_buttons["timetable"].setText(f"课表 {len(today_courses)}")
         self.filter_buttons["done"].setText(f"已完成 {len(done_tasks)}")
         self.filter_buttons["all"].setText(f"全部 {len(all_tasks)}")
 
+        # Collapsed summary: next course + next DDL
+        summary_parts: list[str] = []
+        nxt_course = self.timetable_store.next_upcoming_course(
+            semester_start=self.cfg.get("semester_start")
+        )
+        if nxt_course is not None:
+            c_lbl, _ = course_status(nxt_course, date.today())
+            summary_parts.append(f"下节课：{nxt_course.name} ({c_lbl})")
         if pending_tasks:
             nxt = pending_tasks[0]
             label, _ = countdown_info(nxt)
-            self.collapsed_summary.setText(f"下一项：{nxt.title}  ·  {label}")
-        else:
-            self.collapsed_summary.setText("暂无待办 DDL，保持好心情")
-
-        self.clear_done_btn.setVisible(
-            bool(done_tasks) and self._current_filter in ("done", "all")
+            summary_parts.append(f"DDL：{nxt.title} · {label}")
+        self.collapsed_summary.setText(
+            "  |  ".join(summary_parts) if summary_parts else "暂无待办 DDL，保持好心情"
         )
+
+        is_tt = self._current_filter == "timetable"
+        self.day_nav_bar.setVisible(is_tt)
+        self.clear_done_btn.setVisible(
+            (not is_tt) and bool(done_tasks) and self._current_filter in ("done", "all")
+        )
+        if is_tt:
+            self.add_bar_btn.setText("+ 导入 / 管理课表")
+            self.add_bar_btn.show()
+            self._render_timetable_day()
+            return
+
+        self.add_bar_btn.setText("+ 添加日程 / DDL")
+        if not self.composer.isVisible():
+            self.add_bar_btn.show()
 
         if self._current_filter == "pending":
             visible = pending_tasks
@@ -499,9 +721,16 @@ class FloatingDDLWindow(QWidget):
         else:
             visible = all_tasks
 
+        if self._search_query:
+            q = self._search_query
+            visible = [
+                t for t in visible
+                if q in t.title.lower() or q in t.note.lower()
+            ]
+
         self._render_task_list(visible)
 
-    def _render_task_list(self, tasks: list[Task]) -> None:
+    def _clear_list_layout(self) -> None:
         while self.task_list_layout.count() > 0:
             item = self.task_list_layout.takeAt(0)
             widget = item.widget()
@@ -510,6 +739,58 @@ class FloatingDDLWindow(QWidget):
                 widget.setParent(None)
                 widget.deleteLater()
         self._task_rows.clear()
+        self._course_rows.clear()
+
+    def _render_timetable_day(self) -> None:
+        self._clear_list_layout()
+
+        target_date = date.today() + timedelta(days=self._timetable_day_offset)
+        wd_name = WEEKDAY_NAMES_ZH[target_date.isoweekday()]
+        wk = self.timetable_store.current_week_number(target_date, self.cfg.get("semester_start"))
+        wk_text = f" · 第{wk}周" if wk else ""
+        today_tag = " · 今日" if self._timetable_day_offset == 0 else ""
+        self.day_nav_label.setText(
+            f"{target_date.month}月{target_date.day}日 {wd_name}{wk_text}{today_tag}"
+        )
+
+        courses = self.timetable_store.courses_for_day(
+            target_date,
+            self.cfg.get("semester_start"),
+        )
+        if self._search_query:
+            q = self._search_query
+            courses = [
+                c for c in courses
+                if q in c.name.lower() or q in c.location.lower() or q in c.teacher.lower()
+            ]
+
+        if not courses:
+            empty_box = QWidget(self.task_container)
+            empty_layout = QVBoxLayout(empty_box)
+            empty_layout.setContentsMargins(12, 42, 12, 42)
+            empty_layout.setSpacing(4)
+            t_lbl = QLabel("这一天没有课程安排", empty_box)
+            t_lbl.setObjectName("emptyStateTitle")
+            t_lbl.setAlignment(Qt.AlignCenter)
+            s_lbl = QLabel("点击下方按钮导入 .ics / .csv 课表或手动添加", empty_box)
+            s_lbl.setObjectName("emptyStateSub")
+            s_lbl.setAlignment(Qt.AlignCenter)
+            empty_layout.addWidget(t_lbl)
+            empty_layout.addWidget(s_lbl)
+            self.task_list_layout.addWidget(empty_box)
+            self.task_list_layout.addStretch(1)
+            return
+
+        theme = self.cfg.get("theme", "light")
+        for course in courses:
+            crow = CourseRowWidget(course, target_date, theme_name=theme, parent=self.task_container)
+            crow.deleted.connect(self._on_course_deleted)
+            self._course_rows.append(crow)
+            self.task_list_layout.addWidget(crow)
+        self.task_list_layout.addStretch(1)
+
+    def _render_task_list(self, tasks: list[Task]) -> None:
+        self._clear_list_layout()
 
         theme = self.cfg.get("theme", "light")
         if not tasks:
@@ -517,8 +798,15 @@ class FloatingDDLWindow(QWidget):
             empty_layout = QVBoxLayout(empty_box)
             empty_layout.setContentsMargins(12, 42, 12, 42)
             empty_layout.setSpacing(4)
-            msg = "一切井然有序" if self._current_filter != "done" else "还没有已完成的日程"
-            sub = "点击下方按钮添加新日程或 DDL" if self._current_filter != "done" else "完成后会汇总在这里"
+            if self._search_query:
+                msg = "没有匹配的日程"
+                sub = "试试更换关键词，或按 Esc 清除搜索"
+            elif self._current_filter == "done":
+                msg = "还没有已完成的日程"
+                sub = "完成后会汇总在这里"
+            else:
+                msg = "一切井然有序"
+                sub = "点击下方按钮添加新日程或 DDL"
             t_lbl = QLabel(msg, empty_box)
             t_lbl.setObjectName("emptyStateTitle")
             t_lbl.setAlignment(Qt.AlignCenter)
@@ -536,15 +824,26 @@ class FloatingDDLWindow(QWidget):
             row.toggled.connect(self._on_task_toggled)
             row.deleted.connect(self._on_task_deleted)
             row.edit_requested.connect(self._on_task_edit_requested)
+            row.focus_requested.connect(self._on_row_focus_requested)
             self._task_rows.append(row)
             self.task_list_layout.addWidget(row)
 
         self.task_list_layout.addStretch(1)
 
+    def _on_bottom_primary_action(self) -> None:
+        if self._current_filter == "timetable":
+            self.open_timetable_dialog()
+        else:
+            self.open_add_composer()
+
     def open_add_composer(self) -> None:
         """Show the inline composer in create mode."""
         if self.cfg.get("collapsed", False):
             self.toggle_collapsed()
+        if self._current_filter == "timetable":
+            self.filter_buttons["pending"].setChecked(True)
+            self._current_filter = "pending"
+            self.reload_all()
         self.add_bar_btn.hide()
         self.composer.open_for_create()
 
@@ -569,6 +868,8 @@ class FloatingDDLWindow(QWidget):
                 due=payload["due"],
                 tag=payload["tag"],
                 note=payload["note"],
+                repeat=payload.get("repeat", "none"),
+                remind_before_min=payload.get("remind_before_min"),
             )
         else:
             self.store.add_task(
@@ -576,21 +877,98 @@ class FloatingDDLWindow(QWidget):
                 due=payload["due"],
                 tag=payload["tag"],
                 note=payload["note"],
+                repeat=payload.get("repeat", "none"),
+                remind_before_min=payload.get("remind_before_min"),
             )
         self._close_composer()
-        self.reload_tasks()
+        self.reload_all()
 
     def _on_task_toggled(self, task_id: str) -> None:
-        self.store.toggle_task(task_id)
-        self.reload_tasks()
+        try:
+            task = self.store.get_task(task_id)
+        except KeyError:
+            return
+        if not task.completed and task.repeat != "none":
+            _done, nxt = self.store.complete_with_repeat(task_id)
+            if nxt is not None:
+                self.show_toast(f"已完成！已自动生成下一期（{nxt.due or '待定'}）")
+        else:
+            self.store.toggle_task(task_id)
+        self.reload_all()
 
     def _on_task_deleted(self, task_id: str) -> None:
         self.store.delete_task(task_id)
-        self.reload_tasks()
+        self.reload_all()
+
+    def _on_course_deleted(self, course_id: str) -> None:
+        self.timetable_store.delete_course(course_id)
+        self.reload_all()
 
     def _on_clear_done(self) -> None:
         self.store.clear_completed()
-        self.reload_tasks()
+        self.reload_all()
+
+    def toggle_focus_island(self) -> None:
+        if self.cfg.get("collapsed", False):
+            self.toggle_collapsed()
+        if self.focus_island.isVisible():
+            self.focus_island._on_close()
+        else:
+            self.focus_island.set_duration_minutes(int(self.cfg.get("focus_minutes", 25)))
+            self.focus_island.start_for_task(None, "自由专注", auto_start=False)
+        self._update_control_states()
+
+    def _on_row_focus_requested(self, task_id: str) -> None:
+        try:
+            task = self.store.get_task(task_id)
+        except KeyError:
+            return
+        if self.cfg.get("collapsed", False):
+            self.toggle_collapsed()
+        self.focus_island.set_duration_minutes(int(self.cfg.get("focus_minutes", 25)))
+        self.focus_island.start_for_task(task.id, task.title, auto_start=True)
+        self._update_control_states()
+
+    def _on_focus_completed(self, task_id: Optional[str]) -> None:
+        if task_id:
+            try:
+                task = self.store.increment_focus(task_id)
+                self._notify_user("番茄专注完成", f"已完成「{task.title}」第 {task.focus_sessions} 次专注")
+                self.reload_all()
+                return
+            except KeyError:
+                pass
+        self._notify_user("番茄专注完成", "休息一下，喝口水继续加油！")
+
+    def _on_focus_closed(self) -> None:
+        self._update_control_states()
+
+    def open_timetable_dialog(self) -> None:
+        dlg = TimetableDialog(
+            self.timetable_store,
+            semester_start=self.cfg.get("semester_start"),
+            theme_name=self.cfg.get("theme", "light"),
+            parent=self,
+        )
+        dlg.exec()
+        self.reload_all()
+
+    def open_settings_dialog(self) -> None:
+        dlg = SettingsDialog(
+            self.cfg,
+            self.store,
+            self.timetable_store,
+            self.config_store,
+            parent=self,
+        )
+        if dlg.exec():
+            self.cfg = self.config_store.load()
+            self.focus_island.set_duration_minutes(int(self.cfg.get("focus_minutes", 25)))
+            if hasattr(self, "autostart_act") and win_desktop.IS_WINDOWS:
+                self.autostart_act.setChecked(win_desktop.is_autostart_enabled())
+            self.reminder_engine.reset()
+            self.reload_all()
+            self.show_toast("偏好设置已保存")
 
     def toggle_theme(self) -> None:
         """Switch between Light and Dark frosted themes."""

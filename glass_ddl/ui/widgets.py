@@ -1,28 +1,39 @@
-"""Reusable Apple-style Qt widgets: checkbox, task row, and inline composer."""
+"""Reusable Apple-style Qt widgets: checkbox, task/course rows, Focus Island, and composer."""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Optional
 
-from PySide6.QtCore import QDateTime, QPointF, Qt, Signal
+from PySide6.QtCore import QDateTime, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
+    QComboBox,
     QDateTimeEdit,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from ..models import DUE_FMT, Task, VALID_TAGS, countdown_info, parse_due_datetime
-from .theme import TAG_COLORS, TAG_LABELS, badge_colors
+from ..models import (
+    DUE_FMT,
+    REPEAT_LABELS,
+    Task,
+    VALID_REPEATS,
+    VALID_TAGS,
+    countdown_info,
+    parse_due_datetime,
+)
+from ..timetable import CourseItem, course_status
+from .theme import TAG_COLORS, TAG_LABELS, badge_colors, course_badge_colors
 
 
 class AppleCheckBox(QAbstractButton):
@@ -102,11 +113,12 @@ class TagDotButton(QAbstractButton):
 
 
 class TaskRowWidget(QFrame):
-    """Single task card displaying completion circle, title, due metadata, countdown pill, and delete."""
+    """Single task card displaying completion circle, title, badges, countdown pill, focus & delete."""
 
     toggled = Signal(str)
     deleted = Signal(str)
     edit_requested = Signal(str)
+    focus_requested = Signal(str)
 
     def __init__(
         self,
@@ -151,22 +163,49 @@ class TaskRowWidget(QFrame):
         if task.note:
             meta_parts.append(task.note)
 
-        if meta_parts:
-            self.meta_label = QLabel(" · ".join(meta_parts), self)
-            self.meta_label.setObjectName("taskMeta")
-            self.meta_label.setWordWrap(True)
-            center.addWidget(self.meta_label)
+        if meta_parts or task.repeat != "none" or task.focus_sessions > 0:
+            sub_row = QHBoxLayout()
+            sub_row.setContentsMargins(0, 0, 0, 0)
+            sub_row.setSpacing(5)
+
+            if meta_parts:
+                self.meta_label = QLabel(" · ".join(meta_parts), self)
+                self.meta_label.setObjectName("taskMeta")
+                self.meta_label.setWordWrap(True)
+                sub_row.addWidget(self.meta_label, 1)
+
+            if task.repeat != "none":
+                rep_lbl = QLabel(f"↻ {REPEAT_LABELS.get(task.repeat, task.repeat)}", self)
+                rep_lbl.setObjectName("repeatBadge")
+                sub_row.addWidget(rep_lbl, 0)
+
+            if task.focus_sessions > 0:
+                foc_lbl = QLabel(f"🍅×{task.focus_sessions}", self)
+                foc_lbl.setObjectName("focusBadge")
+                sub_row.addWidget(foc_lbl, 0)
+
+            if not meta_parts:
+                sub_row.addStretch(1)
+            center.addLayout(sub_row)
 
         root.addLayout(center, 1)
 
         right = QHBoxLayout()
         right.setContentsMargins(0, 0, 0, 0)
-        right.setSpacing(4)
+        right.setSpacing(3)
 
         self.badge_label = QLabel(self)
         self.badge_label.setAlignment(Qt.AlignCenter)
         self.refresh_countdown()
         right.addWidget(self.badge_label, 0, Qt.AlignVCenter)
+
+        if not task.completed:
+            self.focus_btn = QPushButton("▶", self)
+            self.focus_btn.setObjectName("rowFocusBtn")
+            self.focus_btn.setToolTip("针对此任务开始番茄专注")
+            self.focus_btn.setCursor(Qt.PointingHandCursor)
+            self.focus_btn.clicked.connect(lambda: self.focus_requested.emit(self.task.id))
+            right.addWidget(self.focus_btn, 0, Qt.AlignVCenter)
 
         self.delete_btn = QPushButton("×", self)
         self.delete_btn.setObjectName("deleteBtn")
@@ -193,6 +232,205 @@ class TaskRowWidget(QFrame):
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
+
+
+class CourseRowWidget(QFrame):
+    """Apple Calendar-style course card with color accent bar and live class status."""
+
+    deleted = Signal(str)
+
+    def __init__(
+        self,
+        course: CourseItem,
+        target_date: date,
+        theme_name: str = "light",
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.course = course
+        self.target_date = target_date
+        self.theme_name = theme_name
+        self.setObjectName("courseRow")
+
+        root = QHBoxLayout(self)
+        root.setContentsMargins(10, 9, 10, 9)
+        root.setSpacing(10)
+
+        accent = QFrame(self)
+        accent.setFixedWidth(4)
+        accent.setMinimumHeight(34)
+        accent.setStyleSheet(
+            f"background-color: {TAG_COLORS.get(course.color, '#007AFF')}; border-radius: 2px;"
+        )
+        root.addWidget(accent)
+
+        center = QVBoxLayout()
+        center.setContentsMargins(0, 0, 0, 0)
+        center.setSpacing(3)
+
+        name_lbl = QLabel(course.name, self)
+        name_lbl.setObjectName("courseName")
+        name_lbl.setWordWrap(True)
+        center.addWidget(name_lbl)
+
+        parts = [f"{course.start_time} - {course.end_time}"]
+        if course.location:
+            parts.append(course.location)
+        if course.teacher:
+            parts.append(course.teacher)
+        meta_lbl = QLabel(" · ".join(parts), self)
+        meta_lbl.setObjectName("courseMeta")
+        meta_lbl.setWordWrap(True)
+        center.addWidget(meta_lbl)
+
+        root.addLayout(center, 1)
+
+        right = QHBoxLayout()
+        right.setSpacing(4)
+        self.status_lbl = QLabel(self)
+        self.status_lbl.setAlignment(Qt.AlignCenter)
+        self.refresh_status()
+        right.addWidget(self.status_lbl, 0, Qt.AlignVCenter)
+
+        del_btn = QPushButton("×", self)
+        del_btn.setObjectName("deleteBtn")
+        del_btn.setToolTip("删除此课程")
+        del_btn.setCursor(Qt.PointingHandCursor)
+        del_btn.clicked.connect(lambda: self.deleted.emit(self.course.id))
+        right.addWidget(del_btn, 0, Qt.AlignVCenter)
+
+        root.addLayout(right, 0)
+
+    def refresh_status(self) -> None:
+        label, state = course_status(self.course, self.target_date)
+        bg, fg = course_badge_colors(state, self.theme_name)
+        self.status_lbl.setText(label)
+        self.status_lbl.setStyleSheet(
+            f"background-color: {bg}; color: {fg}; "
+            "border-radius: 8px; padding: 3px 7px; font-size: 11px; font-weight: 600;"
+        )
+
+
+class FocusIslandWidget(QFrame):
+    """Apple Dynamic Island-style collapsible Pomodoro focus timer capsule."""
+
+    session_completed = Signal(object)  # emits task_id or None
+    closed = Signal()
+
+    def __init__(self, focus_minutes: int = 25, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("focusIsland")
+        self._duration_sec = max(60, focus_minutes * 60)
+        self._remaining_sec = self._duration_sec
+        self._running = False
+        self._task_id: Optional[str] = None
+        self._task_title: str = "自由专注"
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._on_tick)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 9, 12, 9)
+        layout.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+
+        info_col = QVBoxLayout()
+        info_col.setSpacing(1)
+        self.task_lbl = QLabel("◎ 专注模式 · 自由专注", self)
+        self.task_lbl.setObjectName("focusTaskLabel")
+        info_col.addWidget(self.task_lbl)
+
+        self.timer_lbl = QLabel(self._fmt(self._remaining_sec), self)
+        self.timer_lbl.setObjectName("focusTimerLabel")
+        info_col.addWidget(self.timer_lbl)
+        top.addLayout(info_col, 1)
+
+        self.toggle_btn = QPushButton("开始", self)
+        self.toggle_btn.setObjectName("focusCtrlBtn")
+        self.toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.toggle_btn.clicked.connect(self.toggle_running)
+        top.addWidget(self.toggle_btn)
+
+        self.reset_btn = QPushButton("重置", self)
+        self.reset_btn.setObjectName("focusCtrlBtn")
+        self.reset_btn.setCursor(Qt.PointingHandCursor)
+        self.reset_btn.clicked.connect(self.reset_timer)
+        top.addWidget(self.reset_btn)
+
+        close_btn = QPushButton("×", self)
+        close_btn.setObjectName("focusCtrlBtn")
+        close_btn.setCursor(Qt.PointingHandCursor)
+        close_btn.clicked.connect(self._on_close)
+        top.addWidget(close_btn)
+
+        layout.addLayout(top)
+
+        self.progress = QProgressBar(self)
+        self.progress.setObjectName("focusProgress")
+        self.progress.setTextVisible(False)
+        self.progress.setRange(0, self._duration_sec)
+        self.progress.setValue(0)
+        layout.addWidget(self.progress)
+
+    @staticmethod
+    def _fmt(sec: int) -> str:
+        m, s = divmod(max(0, sec), 60)
+        return f"{m:02d}:{s:02d}"
+
+    def set_duration_minutes(self, minutes: int) -> None:
+        self._duration_sec = max(60, minutes * 60)
+        if not self._running:
+            self._remaining_sec = self._duration_sec
+            self.progress.setRange(0, self._duration_sec)
+            self.progress.setValue(0)
+            self.timer_lbl.setText(self._fmt(self._remaining_sec))
+
+    def start_for_task(self, task_id: Optional[str], title: str, auto_start: bool = True) -> None:
+        self._task_id = task_id
+        self._task_title = title.strip() or "自由专注"
+        display = self._task_title if len(self._task_title) <= 18 else self._task_title[:17] + "…"
+        self.task_lbl.setText(f"◎ 专注 · {display}")
+        self.reset_timer()
+        self.show()
+        if auto_start:
+            self.toggle_running()
+
+    def toggle_running(self) -> None:
+        if self._running:
+            self._timer.stop()
+            self._running = False
+            self.toggle_btn.setText("继续")
+        else:
+            self._timer.start()
+            self._running = True
+            self.toggle_btn.setText("暂停")
+
+    def reset_timer(self) -> None:
+        self._timer.stop()
+        self._running = False
+        self._remaining_sec = self._duration_sec
+        self.progress.setRange(0, self._duration_sec)
+        self.progress.setValue(0)
+        self.timer_lbl.setText(self._fmt(self._remaining_sec))
+        self.toggle_btn.setText("开始")
+
+    def _on_tick(self) -> None:
+        self._remaining_sec -= 1
+        elapsed = self._duration_sec - max(0, self._remaining_sec)
+        self.timer_lbl.setText(self._fmt(self._remaining_sec))
+        self.progress.setValue(elapsed)
+        if self._remaining_sec <= 0:
+            completed_id = self._task_id
+            self.reset_timer()
+            self.session_completed.emit(completed_id)
+
+    def _on_close(self) -> None:
+        self.reset_timer()
+        self.hide()
+        self.closed.emit()
 
 
 class TaskComposer(QFrame):
@@ -223,7 +461,6 @@ class TaskComposer(QFrame):
         self.note_input.returnPressed.connect(self._on_submit)
         layout.addWidget(self.note_input)
 
-        # Quick DDL presets row
         preset_row = QHBoxLayout()
         preset_row.setSpacing(5)
         for label, handler in (
@@ -240,10 +477,9 @@ class TaskComposer(QFrame):
         preset_row.addStretch(1)
         layout.addLayout(preset_row)
 
-        # Datetime picker + enable checkbox
         dt_row = QHBoxLayout()
         dt_row.setSpacing(8)
-        self.ddl_check = QCheckBox("设置截止", self)
+        self.ddl_check = QCheckBox("截止", self)
         self.ddl_check.setObjectName("ddlEnableCheck")
         self.ddl_check.setChecked(True)
         self.ddl_check.toggled.connect(self._on_ddl_toggled)
@@ -257,7 +493,26 @@ class TaskComposer(QFrame):
         dt_row.addWidget(self.dt_edit, 1)
         layout.addLayout(dt_row)
 
-        # Tags + Action buttons
+        # Repeat & Reminder row
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(6)
+
+        self.repeat_combo = QComboBox(self)
+        self.repeat_combo.setObjectName("composerCombo")
+        for rep in VALID_REPEATS:
+            self.repeat_combo.addItem(f"↻ {REPEAT_LABELS[rep]}", rep)
+        opt_row.addWidget(self.repeat_combo, 1)
+
+        self.remind_combo = QComboBox(self)
+        self.remind_combo.setObjectName("composerCombo")
+        self.remind_combo.addItem("🔔 默认提醒", None)
+        self.remind_combo.addItem("🔔 提前15分", 15)
+        self.remind_combo.addItem("🔔 提前30分", 30)
+        self.remind_combo.addItem("🔔 提前1小时", 60)
+        self.remind_combo.addItem("🔕 关闭提醒", -1)
+        opt_row.addWidget(self.remind_combo, 1)
+        layout.addLayout(opt_row)
+
         footer = QHBoxLayout()
         footer.setSpacing(6)
         self._tag_buttons: list[TagDotButton] = []
@@ -335,6 +590,8 @@ class TaskComposer(QFrame):
         self.note_input.clear()
         self.ddl_check.setChecked(True)
         self.dt_edit.setDateTime(self._default_due_qdatetime())
+        self.repeat_combo.setCurrentIndex(0)
+        self.remind_combo.setCurrentIndex(0)
         self._select_tag("blue")
         self.submit_btn.setText("添加")
         self.show()
@@ -350,6 +607,13 @@ class TaskComposer(QFrame):
             self._set_due_datetime(due_dt)
         else:
             self.ddl_check.setChecked(False)
+
+        rep_idx = self.repeat_combo.findData(task.repeat)
+        self.repeat_combo.setCurrentIndex(max(0, rep_idx))
+
+        rem_idx = self.remind_combo.findData(task.remind_before_min)
+        self.remind_combo.setCurrentIndex(max(0, rem_idx))
+
         self._select_tag(task.tag)
         self.submit_btn.setText("保存")
         self.show()
@@ -371,6 +635,8 @@ class TaskComposer(QFrame):
                 "note": self.note_input.text().strip(),
                 "due": due_str,
                 "tag": self._selected_tag,
+                "repeat": self.repeat_combo.currentData(),
+                "remind_before_min": self.remind_combo.currentData(),
             }
         )
 

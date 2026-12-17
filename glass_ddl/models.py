@@ -1,7 +1,8 @@
-"""Data models, date parsing, countdown calculation, and sorting for GlassDDL."""
+"""Data models, date parsing, countdown calculation, recurrence, and sorting for GlassDDL."""
 
 from __future__ import annotations
 
+import calendar
 import re
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -10,6 +11,14 @@ from typing import Any, Optional
 
 DUE_FMT = "%Y-%m-%d %H:%M"
 VALID_TAGS = ("blue", "red", "orange", "purple", "green")
+VALID_REPEATS = ("none", "daily", "weekdays", "weekly", "monthly")
+REPEAT_LABELS: dict[str, str] = {
+    "none": "不重复",
+    "daily": "每天",
+    "weekdays": "工作日",
+    "weekly": "每周",
+    "monthly": "每月",
+}
 _NONE_TOKENS = {"", "none", "null", "无", "无截止", "-"}
 
 
@@ -34,6 +43,9 @@ class Task:
     completed_at: Optional[str] = None
     tag: str = "blue"
     note: str = ""
+    repeat: str = "none"
+    remind_before_min: Optional[int] = None
+    focus_sessions: int = 0
     id: str = field(default_factory=new_task_id)
     created_at: str = field(default_factory=now_str)
 
@@ -41,10 +53,21 @@ class Task:
         self.title = self.title.strip()
         if self.tag not in VALID_TAGS:
             self.tag = "blue"
+        if self.repeat not in VALID_REPEATS:
+            self.repeat = "none"
         if self.note is None:
             self.note = ""
         else:
             self.note = self.note.strip()
+        if self.remind_before_min is not None:
+            try:
+                self.remind_before_min = int(self.remind_before_min)
+            except (TypeError, ValueError):
+                self.remind_before_min = None
+        try:
+            self.focus_sessions = max(0, int(self.focus_sessions))
+        except (TypeError, ValueError):
+            self.focus_sessions = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize task into a JSON-compatible dict."""
@@ -53,6 +76,7 @@ class Task:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Task":
         """Deserialize a task from a dict, tolerating missing optional fields."""
+        remind_raw = data.get("remind_before_min")
         return cls(
             id=str(data.get("id") or new_task_id()),
             title=str(data.get("title") or ""),
@@ -61,20 +85,15 @@ class Task:
             completed_at=data.get("completed_at") or None,
             tag=str(data.get("tag") or "blue"),
             note=str(data.get("note") or ""),
+            repeat=str(data.get("repeat") or "none"),
+            remind_before_min=int(remind_raw) if remind_raw is not None else None,
+            focus_sessions=int(data.get("focus_sessions") or 0),
             created_at=str(data.get("created_at") or now_str()),
         )
 
 
 def parse_due(text: Optional[str], now: Optional[datetime] = None) -> Optional[str]:
-    """Parse flexible due-date expressions into ``YYYY-MM-DD HH:MM`` or ``None``.
-
-    Supported formats:
-    - Empty / ``none`` / ``无`` / ``-`` -> ``None``
-    - ``YYYY-MM-DD HH:MM`` or ``YYYY-MM-DD`` (defaults to ``23:59``)
-    - ``MM-DD`` or ``MM-DD HH:MM`` (current year, or next year if date already passed when no year given)
-    - Relative: ``+30m``, ``+2h``, ``+3d``, ``+1w``
-    - Keywords: ``today [HH:MM]``, ``tomorrow [HH:MM]``, ``今天 [HH:MM]``, ``明天 [HH:MM]``
-    """
+    """Parse flexible due-date expressions into ``YYYY-MM-DD HH:MM`` or ``None``."""
     if text is None:
         return None
     raw = text.strip()
@@ -83,7 +102,6 @@ def parse_due(text: Optional[str], now: Optional[datetime] = None) -> Optional[s
 
     ref = now or datetime.now()
 
-    # Relative offset: +30m, +2h, +3d, +1w
     rel_match = re.fullmatch(r"\+(\d+)\s*([mhdw])", raw, re.IGNORECASE)
     if rel_match:
         amount = int(rel_match.group(1))
@@ -96,7 +114,6 @@ def parse_due(text: Optional[str], now: Optional[datetime] = None) -> Optional[s
         }
         return (ref + delta_map[unit]).strftime(DUE_FMT)
 
-    # Keywords: today / tomorrow / 今天 / 明天 with optional HH:MM
     kw_match = re.fullmatch(
         r"(today|tomorrow|今天|明天)(?:\s+(\d{1,2}):(\d{2}))?",
         raw,
@@ -113,7 +130,6 @@ def parse_due(text: Optional[str], now: Optional[datetime] = None) -> Optional[s
             raise ValueError(f"无效的时间: {raw}") from exc
         return dt.strftime(DUE_FMT)
 
-    # Full ISO datetime or date
     for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y/%m/%d %H:%M"):
         try:
             return datetime.strptime(raw, fmt).strftime(DUE_FMT)
@@ -127,7 +143,6 @@ def parse_due(text: Optional[str], now: Optional[datetime] = None) -> Optional[s
         except ValueError:
             pass
 
-    # Short MM-DD [HH:MM]
     short_match = re.fullmatch(
         r"(\d{1,2})-(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?",
         raw,
@@ -163,6 +178,54 @@ def parse_due_datetime(due: Optional[str]) -> Optional[datetime]:
         return None
 
 
+def next_due_for_repeat(
+    due: Optional[str],
+    repeat: str,
+    now: Optional[datetime] = None,
+) -> Optional[str]:
+    """Compute the next occurrence due string for a recurring task."""
+    if repeat not in VALID_REPEATS or repeat == "none":
+        return None
+
+    ref = now or datetime.now()
+    base = parse_due_datetime(due)
+    if base is None:
+        base = datetime(ref.year, ref.month, ref.day, 23, 59)
+
+    if repeat == "daily":
+        nxt = base + timedelta(days=1)
+        while nxt <= ref:
+            nxt += timedelta(days=1)
+        return nxt.strftime(DUE_FMT)
+
+    if repeat == "weekdays":
+        nxt = base + timedelta(days=1)
+        while nxt.weekday() >= 5 or nxt <= ref:
+            nxt += timedelta(days=1)
+        return nxt.strftime(DUE_FMT)
+
+    if repeat == "weekly":
+        nxt = base + timedelta(days=7)
+        while nxt <= ref:
+            nxt += timedelta(days=7)
+        return nxt.strftime(DUE_FMT)
+
+    if repeat == "monthly":
+        year, month = base.year, base.month
+        target_day = base.day
+        while True:
+            month += 1
+            if month > 12:
+                month = 1
+                year += 1
+            last_day = calendar.monthrange(year, month)[1]
+            nxt = datetime(year, month, min(target_day, last_day), base.hour, base.minute)
+            if nxt > ref:
+                return nxt.strftime(DUE_FMT)
+
+    return None
+
+
 def _format_span(total_seconds: int) -> str:
     """Format a non-negative second span into a compact Chinese duration."""
     minutes = max(1, total_seconds // 60)
@@ -178,10 +241,7 @@ def _format_span(total_seconds: int) -> str:
 
 
 def countdown_info(task: Task, now: Optional[datetime] = None) -> tuple[str, str]:
-    """Return ``(label, urgency)`` for display in UI and CLI.
-
-    Urgency levels: ``done``, ``overdue``, ``urgent``, ``soon``, ``normal``, ``none``.
-    """
+    """Return ``(label, urgency)`` for display in UI and CLI."""
     if task.completed:
         return ("已完成", "done")
 

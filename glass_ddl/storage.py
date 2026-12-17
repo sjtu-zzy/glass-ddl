@@ -8,7 +8,15 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-from .models import Task, VALID_TAGS, now_str, parse_due, sort_tasks
+from .models import (
+    Task,
+    VALID_REPEATS,
+    VALID_TAGS,
+    next_due_for_repeat,
+    now_str,
+    parse_due,
+    sort_tasks,
+)
 
 
 def resolve_data_dir(base_dir: Optional[Path] = None) -> Path:
@@ -23,7 +31,7 @@ def resolve_data_dir(base_dir: Optional[Path] = None) -> Path:
     return path
 
 
-def _atomic_write_json(path: Path, payload: Any) -> None:
+def atomic_write_json(path: Path, payload: Any) -> None:
     """Write JSON atomically using a temporary file in the same directory."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
@@ -62,7 +70,7 @@ class TaskStore:
 
     def save(self, tasks: list[Task]) -> None:
         """Atomically persist all tasks to ``tasks.json``."""
-        _atomic_write_json(self.file_path, [t.to_dict() for t in tasks])
+        atomic_write_json(self.file_path, [t.to_dict() for t in tasks])
 
     def list_tasks(self, status: str = "all") -> list[Task]:
         """Return sorted tasks filtered by ``all``, ``pending``, or ``done``."""
@@ -79,6 +87,8 @@ class TaskStore:
         due: Optional[str] = None,
         tag: str = "blue",
         note: str = "",
+        repeat: str = "none",
+        remind_before_min: Optional[int] = None,
     ) -> Task:
         """Create, persist, and return a new Task."""
         clean_title = title.strip()
@@ -86,11 +96,14 @@ class TaskStore:
             raise ValueError("任务标题不能为空")
         normalized_due = parse_due(due) if due else None
         normalized_tag = tag if tag in VALID_TAGS else "blue"
+        normalized_repeat = repeat if repeat in VALID_REPEATS else "none"
         task = Task(
             title=clean_title,
             due=normalized_due,
             tag=normalized_tag,
             note=note.strip() if note else "",
+            repeat=normalized_repeat,
+            remind_before_min=remind_before_min,
         )
         tasks = self.load()
         tasks.append(task)
@@ -137,6 +150,39 @@ class TaskStore:
         self.save(tasks)
         return task
 
+    def complete_with_repeat(self, id_prefix: str) -> tuple[Task, Optional[Task]]:
+        """Complete a task and automatically spawn the next occurrence if recurring."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        task.completed = True
+        task.completed_at = now_str()
+
+        next_task: Optional[Task] = None
+        if task.repeat in VALID_REPEATS and task.repeat != "none":
+            nxt_due = next_due_for_repeat(task.due, task.repeat)
+            next_task = Task(
+                title=task.title,
+                due=nxt_due,
+                tag=task.tag,
+                note=task.note,
+                repeat=task.repeat,
+                remind_before_min=task.remind_before_min,
+            )
+            tasks.append(next_task)
+
+        self.save(tasks)
+        return task, next_task
+
+    def increment_focus(self, id_prefix: str) -> Task:
+        """Increment Pomodoro focus session count for the matching task."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        task.focus_sessions += 1
+        self.save(tasks)
+        return task
+
     def update_task(
         self,
         id_prefix: str,
@@ -145,6 +191,8 @@ class TaskStore:
         due: Optional[str] = "__UNSET__",
         tag: Optional[str] = None,
         note: Optional[str] = None,
+        repeat: Optional[str] = None,
+        remind_before_min: Any = "__UNSET__",
     ) -> Task:
         """Update fields of an existing task and persist."""
         tasks = self.load()
@@ -161,6 +209,10 @@ class TaskStore:
             task.tag = tag
         if note is not None:
             task.note = note.strip()
+        if repeat is not None and repeat in VALID_REPEATS:
+            task.repeat = repeat
+        if remind_before_min != "__UNSET__":
+            task.remind_before_min = remind_before_min
         self.save(tasks)
         return task
 
@@ -191,6 +243,12 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "y": None,
     "width": 392,
     "height": 540,
+    "reminders_enabled": True,
+    "remind_before_min": 30,
+    "course_remind_min": 15,
+    "sound_enabled": True,
+    "semester_start": None,
+    "focus_minutes": 25,
 }
 
 
@@ -220,10 +278,22 @@ class ConfigStore:
             cfg["opacity"] = max(0.55, min(1.0, float(cfg.get("opacity", 0.95))))
         except (TypeError, ValueError):
             cfg["opacity"] = 0.95
+        try:
+            cfg["remind_before_min"] = max(1, int(cfg.get("remind_before_min", 30)))
+        except (TypeError, ValueError):
+            cfg["remind_before_min"] = 30
+        try:
+            cfg["course_remind_min"] = max(1, int(cfg.get("course_remind_min", 15)))
+        except (TypeError, ValueError):
+            cfg["course_remind_min"] = 15
+        try:
+            cfg["focus_minutes"] = max(1, min(120, int(cfg.get("focus_minutes", 25))))
+        except (TypeError, ValueError):
+            cfg["focus_minutes"] = 25
         return cfg
 
     def save(self, cfg: dict[str, Any]) -> None:
         """Atomically persist UI configuration."""
         merged = dict(DEFAULT_CONFIG)
         merged.update(cfg)
-        _atomic_write_json(self.file_path, merged)
+        atomic_write_json(self.file_path, merged)
