@@ -1,0 +1,229 @@
+"""Atomic JSON persistence for tasks and window configuration."""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Optional
+
+from .models import Task, VALID_TAGS, now_str, parse_due, sort_tasks
+
+
+def resolve_data_dir(base_dir: Optional[Path] = None) -> Path:
+    """Resolve the storage directory, honoring ``GLASS_DDL_HOME``."""
+    if base_dir is not None:
+        path = Path(base_dir)
+    elif os.environ.get("GLASS_DDL_HOME"):
+        path = Path(os.environ["GLASS_DDL_HOME"])
+    else:
+        path = Path.home() / ".glass_ddl"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically using a temporary file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", suffix=".json", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+class TaskStore:
+    """Manages persistent CRUD operations on ``tasks.json``."""
+
+    def __init__(self, base_dir: Optional[Path] = None) -> None:
+        self.base_dir = resolve_data_dir(base_dir)
+        self.file_path = self.base_dir / "tasks.json"
+
+    def load(self) -> list[Task]:
+        """Load tasks from disk; returns an empty list if missing or unreadable."""
+        if not self.file_path.exists():
+            return []
+        try:
+            raw = self.file_path.read_text(encoding="utf-8")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, list):
+            return []
+        return [Task.from_dict(item) for item in data if isinstance(item, dict)]
+
+    def save(self, tasks: list[Task]) -> None:
+        """Atomically persist all tasks to ``tasks.json``."""
+        _atomic_write_json(self.file_path, [t.to_dict() for t in tasks])
+
+    def list_tasks(self, status: str = "all") -> list[Task]:
+        """Return sorted tasks filtered by ``all``, ``pending``, or ``done``."""
+        tasks = sort_tasks(self.load())
+        if status == "pending":
+            return [t for t in tasks if not t.completed]
+        if status == "done":
+            return [t for t in tasks if t.completed]
+        return tasks
+
+    def add_task(
+        self,
+        title: str,
+        due: Optional[str] = None,
+        tag: str = "blue",
+        note: str = "",
+    ) -> Task:
+        """Create, persist, and return a new Task."""
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("任务标题不能为空")
+        normalized_due = parse_due(due) if due else None
+        normalized_tag = tag if tag in VALID_TAGS else "blue"
+        task = Task(
+            title=clean_title,
+            due=normalized_due,
+            tag=normalized_tag,
+            note=note.strip() if note else "",
+        )
+        tasks = self.load()
+        tasks.append(task)
+        self.save(tasks)
+        return task
+
+    def _find_index(self, tasks: list[Task], id_prefix: str) -> int:
+        prefix = id_prefix.strip().lower()
+        if not prefix:
+            raise KeyError("任务 ID 不能为空")
+        exact = [i for i, t in enumerate(tasks) if t.id.lower() == prefix]
+        if len(exact) == 1:
+            return exact[0]
+        matches = [i for i, t in enumerate(tasks) if t.id.lower().startswith(prefix)]
+        if not matches:
+            raise KeyError(f"未找到 ID 为 '{id_prefix}' 的任务")
+        if len(matches) > 1:
+            raise KeyError(f"ID 前缀 '{id_prefix}' 匹配到多个任务，请提供更多字符")
+        return matches[0]
+
+    def get_task(self, id_prefix: str) -> Task:
+        """Return a task matching an exact ID or unambiguous ID prefix."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        return tasks[idx]
+
+    def toggle_task(self, id_prefix: str) -> Task:
+        """Toggle completion status of the matching task."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        task.completed = not task.completed
+        task.completed_at = now_str() if task.completed else None
+        self.save(tasks)
+        return task
+
+    def set_completed(self, id_prefix: str, completed: bool) -> Task:
+        """Explicitly set completion status of the matching task."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        task.completed = bool(completed)
+        task.completed_at = now_str() if task.completed else None
+        self.save(tasks)
+        return task
+
+    def update_task(
+        self,
+        id_prefix: str,
+        *,
+        title: Optional[str] = None,
+        due: Optional[str] = "__UNSET__",
+        tag: Optional[str] = None,
+        note: Optional[str] = None,
+    ) -> Task:
+        """Update fields of an existing task and persist."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise ValueError("任务标题不能为空")
+            task.title = clean_title
+        if due != "__UNSET__":
+            task.due = parse_due(due) if due else None
+        if tag is not None and tag in VALID_TAGS:
+            task.tag = tag
+        if note is not None:
+            task.note = note.strip()
+        self.save(tasks)
+        return task
+
+    def delete_task(self, id_prefix: str) -> Task:
+        """Delete a task by ID or prefix and return the deleted task."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        removed = tasks.pop(idx)
+        self.save(tasks)
+        return removed
+
+    def clear_completed(self) -> int:
+        """Remove all completed tasks and return the count removed."""
+        tasks = self.load()
+        remaining = [t for t in tasks if not t.completed]
+        removed_count = len(tasks) - len(remaining)
+        if removed_count:
+            self.save(remaining)
+        return removed_count
+
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "theme": "light",
+    "opacity": 0.95,
+    "pinned": True,
+    "collapsed": False,
+    "x": None,
+    "y": None,
+    "width": 392,
+    "height": 540,
+}
+
+
+class ConfigStore:
+    """Manages persistent UI settings in ``config.json``."""
+
+    def __init__(self, base_dir: Optional[Path] = None) -> None:
+        self.base_dir = resolve_data_dir(base_dir)
+        self.file_path = self.base_dir / "config.json"
+
+    def load(self) -> dict[str, Any]:
+        """Load UI configuration merged with defaults."""
+        cfg = dict(DEFAULT_CONFIG)
+        if not self.file_path.exists():
+            return cfg
+        try:
+            data = json.loads(self.file_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return cfg
+        if isinstance(data, dict):
+            for key in DEFAULT_CONFIG:
+                if key in data:
+                    cfg[key] = data[key]
+        if cfg.get("theme") not in ("light", "dark"):
+            cfg["theme"] = "light"
+        try:
+            cfg["opacity"] = max(0.55, min(1.0, float(cfg.get("opacity", 0.95))))
+        except (TypeError, ValueError):
+            cfg["opacity"] = 0.95
+        return cfg
+
+    def save(self, cfg: dict[str, Any]) -> None:
+        """Atomically persist UI configuration."""
+        merged = dict(DEFAULT_CONFIG)
+        merged.update(cfg)
+        _atomic_write_json(self.file_path, merged)
