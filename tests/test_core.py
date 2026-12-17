@@ -18,6 +18,7 @@ from glass_ddl.models import (
     countdown_info,
     next_due_for_repeat,
     parse_due,
+    smart_parse_quick_input,
     sort_tasks,
 )
 from glass_ddl.reminders import ReminderEngine
@@ -104,8 +105,16 @@ class TestModels(unittest.TestCase):
             completed=True,
             completed_at="2026-12-17 09:30",
         )
-        ordered = sort_tasks([t_done, t_noddl, t_late, t_early])
-        self.assertEqual([t.title for t in ordered], ["Early", "Late", "No DDL", "Done"])
+        t_starred = Task(title="Starred", due="2026-12-28 10:00", starred=True, created_at="2026-12-17 09:00")
+        ordered = sort_tasks([t_done, t_noddl, t_late, t_early, t_starred])
+        self.assertEqual([t.title for t in ordered], ["Starred", "Early", "Late", "No DDL", "Done"])
+
+    def test_smart_parse_quick_input(self) -> None:
+        parsed = smart_parse_quick_input("明天 18:00 交实验报告 #red 每周", now=self.now)
+        self.assertEqual(parsed["title"], "交实验报告")
+        self.assertEqual(parsed["due"], "2026-12-18 18:00")
+        self.assertEqual(parsed["tag"], "red")
+        self.assertEqual(parsed["repeat"], "weekly")
 
 
 class TestTimetableAndReminders(unittest.TestCase):
@@ -205,6 +214,16 @@ class TestStorageAndCLI(unittest.TestCase):
         focused = store.increment_focus(nxt.id)
         self.assertEqual(focused.focus_sessions, 1)
 
+        starred = store.toggle_star(nxt.id)
+        self.assertTrue(starred.starred)
+        snoozed = store.snooze_task(nxt.id, 60, now=datetime(2099, 1, 2, 19, 0))
+        self.assertEqual(snoozed.due, "2099-01-02 21:00")
+
+        t_sub = store.add_task("论文终稿", subtasks=[{"text": "排版", "done": False}])
+        t_sub = store.toggle_subtask(t_sub.id, 0)
+        self.assertTrue(t_sub.subtasks[0]["done"])
+        store.delete_task(t_sub.id)
+
         removed = store.clear_completed()
         self.assertEqual(removed, 1)
         deleted = store.delete_task(t2.id)
@@ -255,6 +274,10 @@ class TestStorageAndCLI(unittest.TestCase):
             self.assertEqual(cli_main(["timetable", "sample", str(sample_csv)]), 0)
             self.assertEqual(cli_main(["timetable", "import", str(sample_csv), "--replace"]), 0)
             self.assertEqual(cli_main(["timetable", "today"]), 0)
+            self.assertEqual(cli_main(["quick", "明天 19:00 写周报 #purple 每周"]), 0)
+            q_id = store.list_tasks("pending")[0].id
+            self.assertEqual(cli_main(["star", q_id[:4]]), 0)
+            self.assertEqual(cli_main(["snooze", q_id[:4], "30"]), 0)
 
 
 if __name__ == "__main__":

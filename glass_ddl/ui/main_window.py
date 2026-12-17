@@ -38,13 +38,21 @@ from PySide6.QtWidgets import (
 )
 
 from .. import win_desktop
-from ..models import Task, countdown_info
+from ..models import Task, VALID_TAGS, countdown_info, smart_parse_quick_input
 from ..reminders import ReminderEngine
 from ..storage import ConfigStore, TaskStore
 from ..timetable import TimetableStore, WEEKDAY_NAMES_ZH, course_status
 from .dialogs import SettingsDialog, TimetableDialog
+from .notifications import AppleNotificationBanner
 from .theme import build_stylesheet
-from .widgets import CourseRowWidget, FocusIslandWidget, TaskComposer, TaskRowWidget
+from .widgets import (
+    ActivityRingStrip,
+    CourseRowWidget,
+    FocusIslandWidget,
+    TagDotButton,
+    TaskComposer,
+    TaskRowWidget,
+)
 
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _OPACITY_STEPS = (0.96, 0.86, 0.74)
@@ -102,9 +110,11 @@ class FloatingDDLWindow(QWidget):
         self._current_filter = "pending"
         self._timetable_day_offset = 0
         self._search_query = ""
+        self._tag_filter: Optional[str] = None
         self._drag_offset: Optional[QPoint] = None
         self._task_rows: list[TaskRowWidget] = []
         self._course_rows: list[CourseRowWidget] = []
+        self._active_banners: list[AppleNotificationBanner] = []
         self._tray: Optional[QSystemTrayIcon] = None
         self._watcher: Optional[QFileSystemWatcher] = None
 
@@ -248,6 +258,10 @@ class FloatingDDLWindow(QWidget):
         header.addLayout(controls)
         card_layout.addLayout(header)
 
+        # Activity Ring Summary Strip
+        self.activity_strip = ActivityRingStrip(self.card)
+        card_layout.addWidget(self.activity_strip)
+
         # Dynamic Island Focus Timer
         self.focus_island = FocusIslandWidget(
             focus_minutes=int(self.cfg.get("focus_minutes", 25)),
@@ -309,13 +323,35 @@ class FloatingDDLWindow(QWidget):
         self.filter_buttons["pending"].setChecked(True)
         body_layout.addWidget(seg_track)
 
-        # Search bar (Ctrl+F)
-        self.search_input = QLineEdit(self.body_widget)
+        # Search + tag filter bar (Ctrl+F)
+        self.search_bar = QWidget(self.body_widget)
+        search_row = QHBoxLayout(self.search_bar)
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(4)
+
+        self.search_input = QLineEdit(self.search_bar)
         self.search_input.setObjectName("searchInput")
         self.search_input.setPlaceholderText("搜索标题、备注或课程（Esc 关闭）…")
         self.search_input.textChanged.connect(self._on_search_changed)
-        self.search_input.hide()
-        body_layout.addWidget(self.search_input)
+        search_row.addWidget(self.search_input, 1)
+
+        self._filter_tag_dots: list[TagDotButton] = []
+        for tag in VALID_TAGS:
+            dot = TagDotButton(tag, self.search_bar)
+            dot.clicked.connect(lambda _c=False, t=tag: self._toggle_tag_filter(t))
+            self._filter_tag_dots.append(dot)
+            search_row.addWidget(dot)
+
+        self.search_bar.hide()
+        body_layout.addWidget(self.search_bar)
+
+        # Quick Smart-Add Bar (Ctrl+K)
+        self.quick_input = QLineEdit(self.body_widget)
+        self.quick_input.setObjectName("searchInput")
+        self.quick_input.setPlaceholderText("⚡ 智能速记：如「明天 18:00 交实验报告 #red 每周」（回车添加）")
+        self.quick_input.returnPressed.connect(self._on_quick_add_submit)
+        self.quick_input.hide()
+        body_layout.addWidget(self.quick_input)
 
         # Day navigation bar (only shown on timetable tab)
         self.day_nav_bar = QFrame(self.body_widget)
@@ -471,6 +507,8 @@ class FloatingDDLWindow(QWidget):
     def _setup_shortcuts(self) -> None:
         new_sc = QShortcut(QKeySequence("Ctrl+N"), self)
         new_sc.activated.connect(self.open_add_composer)
+        quick_sc = QShortcut(QKeySequence("Ctrl+K"), self)
+        quick_sc.activated.connect(self.toggle_quick_add)
         search_sc = QShortcut(QKeySequence("Ctrl+F"), self)
         search_sc.activated.connect(self.toggle_search)
         esc_sc = QShortcut(QKeySequence("Escape"), self)
@@ -479,9 +517,16 @@ class FloatingDDLWindow(QWidget):
     def _on_escape(self) -> None:
         if self.composer.isVisible():
             self._close_composer()
-        elif self.search_input.isVisible():
+        elif self.quick_input.isVisible():
+            self.quick_input.clear()
+            self.quick_input.hide()
+        elif self.search_bar.isVisible():
             self.search_input.clear()
-            self.search_input.hide()
+            self._tag_filter = None
+            for dot in self._filter_tag_dots:
+                dot.setChecked(False)
+            self.search_bar.hide()
+            self.reload_all()
 
     def _setup_timers_and_watcher(self) -> None:
         self._tick_timer = QTimer(self)
@@ -599,12 +644,28 @@ class FloatingDDLWindow(QWidget):
         self.toast_label.show()
         self._toast_timer.start()
 
-    def _notify_user(self, title: str, body: str) -> None:
+    def _notify_user(self, title: str, body: str, task_id: Optional[str] = None) -> None:
         if self.cfg.get("sound_enabled", True):
             _play_gentle_chime()
         if self._tray is not None and self._tray.isVisible():
             self._tray.showMessage(title, body, QSystemTrayIcon.Information, 6000)
         self.show_toast(f"{title}：{body}")
+
+        banner = AppleNotificationBanner(
+            title,
+            body,
+            task_id=task_id,
+            theme_name=self.cfg.get("theme", "light"),
+            icon=create_app_icon(),
+        )
+        banner.snoozed.connect(self._on_snooze_requested)
+        banner.dismissed.connect(self._on_banner_dismissed)
+        self._active_banners.append(banner)
+        banner.show_at_top_right(len(self._active_banners) - 1)
+
+    def _on_banner_dismissed(self, banner: object) -> None:
+        if banner in self._active_banners:
+            self._active_banners.remove(banner)
 
     def _check_reminders(self) -> None:
         if not self.cfg.get("reminders_enabled", True):
@@ -617,7 +678,7 @@ class FloatingDDLWindow(QWidget):
             semester_start=self.cfg.get("semester_start"),
         )
         for alert in alerts:
-            self._notify_user(alert.title, alert.body)
+            self._notify_user(alert.title, alert.body, task_id=alert.task_id)
 
     def _on_tick(self) -> None:
         self.date_label.setText(self._format_today())
@@ -636,12 +697,49 @@ class FloatingDDLWindow(QWidget):
     def toggle_search(self) -> None:
         if self.cfg.get("collapsed", False):
             self.toggle_collapsed()
-        if self.search_input.isVisible():
+        if self.search_bar.isVisible():
             self.search_input.clear()
-            self.search_input.hide()
+            self._tag_filter = None
+            for dot in self._filter_tag_dots:
+                dot.setChecked(False)
+            self.search_bar.hide()
+            self.reload_all()
         else:
-            self.search_input.show()
+            self.search_bar.show()
             self.search_input.setFocus()
+
+    def _toggle_tag_filter(self, tag: str) -> None:
+        self._tag_filter = None if self._tag_filter == tag else tag
+        for dot in self._filter_tag_dots:
+            dot.setChecked(dot.tag == self._tag_filter)
+        self.reload_all()
+
+    def toggle_quick_add(self) -> None:
+        if self.cfg.get("collapsed", False):
+            self.toggle_collapsed()
+        if self.quick_input.isVisible():
+            self.quick_input.clear()
+            self.quick_input.hide()
+        else:
+            self.quick_input.show()
+            self.quick_input.setFocus()
+
+    def _on_quick_add_submit(self) -> None:
+        raw = self.quick_input.text().strip()
+        if not raw:
+            return
+        parsed = smart_parse_quick_input(raw)
+        task = self.store.add_task(
+            title=parsed["title"],
+            due=parsed["due"],
+            tag=parsed["tag"],
+            repeat=parsed["repeat"],
+        )
+        self.quick_input.clear()
+        self.quick_input.hide()
+        cd_label, _ = countdown_info(task)
+        self.show_toast(f"⚡ 已速记「{task.title}」({cd_label})")
+        self.reload_all()
 
     def _on_search_changed(self, text: str) -> None:
         self._search_query = text.strip().lower()
@@ -675,6 +773,18 @@ class FloatingDDLWindow(QWidget):
         today_courses = self.timetable_store.courses_for_day(
             date.today(),
             self.cfg.get("semester_start"),
+        )
+        overdue_count = sum(
+            1 for t in pending_tasks if countdown_info(t)[1] == "overdue"
+        )
+        focus_total = sum(t.focus_sessions for t in all_tasks)
+        self.activity_strip.update_stats(
+            done_count=len(done_tasks),
+            total_count=len(all_tasks),
+            overdue_count=overdue_count,
+            today_courses=len(today_courses),
+            focus_total=focus_total,
+            theme_name=self.cfg.get("theme", "light"),
         )
 
         self.count_pill.setText(f"{len(pending_tasks)} 待办")
@@ -727,6 +837,8 @@ class FloatingDDLWindow(QWidget):
                 t for t in visible
                 if q in t.title.lower() or q in t.note.lower()
             ]
+        if self._tag_filter:
+            visible = [t for t in visible if t.tag == self._tag_filter]
 
         self._render_task_list(visible)
 
@@ -825,6 +937,9 @@ class FloatingDDLWindow(QWidget):
             row.deleted.connect(self._on_task_deleted)
             row.edit_requested.connect(self._on_task_edit_requested)
             row.focus_requested.connect(self._on_row_focus_requested)
+            row.star_toggled.connect(self._on_star_toggled)
+            row.subtask_toggled.connect(self._on_subtask_toggled)
+            row.snooze_requested.connect(self._on_snooze_requested)
             self._task_rows.append(row)
             self.task_list_layout.addWidget(row)
 
@@ -870,6 +985,8 @@ class FloatingDDLWindow(QWidget):
                 note=payload["note"],
                 repeat=payload.get("repeat", "none"),
                 remind_before_min=payload.get("remind_before_min"),
+                starred=payload.get("starred", False),
+                subtasks=payload.get("subtasks", []),
             )
         else:
             self.store.add_task(
@@ -879,9 +996,27 @@ class FloatingDDLWindow(QWidget):
                 note=payload["note"],
                 repeat=payload.get("repeat", "none"),
                 remind_before_min=payload.get("remind_before_min"),
+                starred=payload.get("starred", False),
+                subtasks=payload.get("subtasks", []),
             )
         self._close_composer()
         self.reload_all()
+
+    def _on_star_toggled(self, task_id: str) -> None:
+        self.store.toggle_star(task_id)
+        self.reload_all()
+
+    def _on_subtask_toggled(self, task_id: str, index: int) -> None:
+        self.store.toggle_subtask(task_id, index)
+        self.reload_all()
+
+    def _on_snooze_requested(self, task_id: str, minutes: int) -> None:
+        try:
+            task = self.store.snooze_task(task_id, minutes)
+            self.show_toast(f"已延后「{task.title}」至 {task.due}")
+            self.reload_all()
+        except KeyError:
+            pass
 
     def _on_task_toggled(self, task_id: str) -> None:
         try:
@@ -1013,6 +1148,7 @@ class FloatingDDLWindow(QWidget):
 
     def _apply_collapsed_state(self) -> None:
         collapsed = bool(self.cfg.get("collapsed", False))
+        self.activity_strip.setVisible(not collapsed)
         self.body_widget.setVisible(not collapsed)
         self.collapsed_summary.setVisible(collapsed)
         width = int(self.cfg.get("width") or 392)

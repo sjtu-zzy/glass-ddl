@@ -5,16 +5,19 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
 from .models import (
+    DUE_FMT,
     Task,
     VALID_REPEATS,
     VALID_TAGS,
     next_due_for_repeat,
     now_str,
     parse_due,
+    parse_due_datetime,
     sort_tasks,
 )
 
@@ -89,6 +92,8 @@ class TaskStore:
         note: str = "",
         repeat: str = "none",
         remind_before_min: Optional[int] = None,
+        starred: bool = False,
+        subtasks: Optional[list[dict[str, Any]]] = None,
     ) -> Task:
         """Create, persist, and return a new Task."""
         clean_title = title.strip()
@@ -104,6 +109,8 @@ class TaskStore:
             note=note.strip() if note else "",
             repeat=normalized_repeat,
             remind_before_min=remind_before_min,
+            starred=starred,
+            subtasks=subtasks or [],
         )
         tasks = self.load()
         tasks.append(task)
@@ -168,6 +175,8 @@ class TaskStore:
                 note=task.note,
                 repeat=task.repeat,
                 remind_before_min=task.remind_before_min,
+                starred=task.starred,
+                subtasks=[{"text": s["text"], "done": False} for s in task.subtasks],
             )
             tasks.append(next_task)
 
@@ -183,6 +192,37 @@ class TaskStore:
         self.save(tasks)
         return task
 
+    def toggle_star(self, id_prefix: str) -> Task:
+        """Toggle the starred/pinned status of a task."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        task.starred = not task.starred
+        self.save(tasks)
+        return task
+
+    def snooze_task(self, id_prefix: str, minutes: int, now: Optional[datetime] = None) -> Task:
+        """Push a task's due time forward by ``minutes`` from max(now, current_due)."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        ref = now or datetime.now()
+        cur = parse_due_datetime(task.due)
+        base = cur if (cur is not None and cur > ref) else ref
+        task.due = (base + timedelta(minutes=minutes)).strftime(DUE_FMT)
+        self.save(tasks)
+        return task
+
+    def toggle_subtask(self, id_prefix: str, index: int) -> Task:
+        """Toggle completion status of a subtask at ``index``."""
+        tasks = self.load()
+        idx = self._find_index(tasks, id_prefix)
+        task = tasks[idx]
+        if 0 <= index < len(task.subtasks):
+            task.subtasks[index]["done"] = not bool(task.subtasks[index].get("done", False))
+            self.save(tasks)
+        return task
+
     def update_task(
         self,
         id_prefix: str,
@@ -193,6 +233,8 @@ class TaskStore:
         note: Optional[str] = None,
         repeat: Optional[str] = None,
         remind_before_min: Any = "__UNSET__",
+        starred: Optional[bool] = None,
+        subtasks: Optional[list[dict[str, Any]]] = None,
     ) -> Task:
         """Update fields of an existing task and persist."""
         tasks = self.load()
@@ -213,6 +255,14 @@ class TaskStore:
             task.repeat = repeat
         if remind_before_min != "__UNSET__":
             task.remind_before_min = remind_before_min
+        if starred is not None:
+            task.starred = bool(starred)
+        if subtasks is not None:
+            task.subtasks = [
+                {"text": str(s.get("text") or "").strip(), "done": bool(s.get("done", False))}
+                for s in subtasks
+                if isinstance(s, dict) and str(s.get("text") or "").strip()
+            ]
         self.save(tasks)
         return task
 

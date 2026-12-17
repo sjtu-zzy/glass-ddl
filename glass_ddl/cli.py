@@ -9,7 +9,13 @@ from pathlib import Path
 from typing import Optional
 
 from . import win_desktop
-from .models import REPEAT_LABELS, VALID_REPEATS, VALID_TAGS, countdown_info
+from .models import (
+    REPEAT_LABELS,
+    VALID_REPEATS,
+    VALID_TAGS,
+    countdown_info,
+    smart_parse_quick_input,
+)
 from .storage import ConfigStore, TaskStore
 from .timetable import (
     TimetableStore,
@@ -74,6 +80,16 @@ def _build_parser() -> argparse.ArgumentParser:
     rm_p.add_argument("id", help="任务 ID 或前缀")
 
     sub.add_parser("clear-done", help="清理所有已完成任务")
+
+    quick_p = sub.add_parser("quick", help="自然语言速记一条日程（如 '明天 18:00 交报告 #red 每周'）")
+    quick_p.add_argument("text", help="自然语言描述")
+
+    star_p = sub.add_parser("star", help="标星或取消标星任务")
+    star_p.add_argument("id", help="任务 ID 或前缀")
+
+    sn_p = sub.add_parser("snooze", help="延后任务截止时间")
+    sn_p.add_argument("id", help="任务 ID 或前缀")
+    sn_p.add_argument("minutes", type=int, help="延后分钟数（如 30 / 120）")
 
     tt_p = sub.add_parser("timetable", help="管理课程表")
     tt_sub = tt_p.add_subparsers(dest="tt_command", required=True)
@@ -168,6 +184,29 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.command == "clear-done":
             removed = store.clear_completed()
             print(f"已清理 {removed} 条已完成任务。")
+            return 0
+
+        if args.command == "quick":
+            parsed = smart_parse_quick_input(args.text)
+            task = store.add_task(
+                title=parsed["title"],
+                due=parsed["due"],
+                tag=parsed["tag"],
+                repeat=parsed["repeat"],
+            )
+            cd_label, _ = countdown_info(task)
+            print(f"⚡ 已速记 [{task.id}] {task.title} ({cd_label})")
+            return 0
+
+        if args.command == "star":
+            task = store.toggle_star(args.id)
+            state = "已标星 ★" if task.starred else "已取消标星"
+            print(f"{state} [{task.id}] {task.title}")
+            return 0
+
+        if args.command == "snooze":
+            task = store.snooze_task(args.id, args.minutes)
+            print(f"已延后 [{task.id}] {task.title} -> {task.due}")
             return 0
 
         if args.command == "timetable":

@@ -22,11 +22,15 @@
 - **灵动岛番茄专注计时器（NEW）**：
   - 点击顶部 `◎` 或任意任务行 `▶` 按钮即可展开 Apple Dynamic Island 风格的专注倒计时胶囊，完成专注后自动累计任务番茄数 `🍅×N`。
 - **高效检索与偏好设置（NEW）**：
-  - `Ctrl+F` 快捷搜索日程与课程，支持一键导出全量 JSON 数据备份与右下角拖拽调整窗口大小。
+  - `Ctrl+F` 快捷搜索 + 5 色标签过滤，支持一键导出/恢复全量 JSON 数据备份与右下角拖拽调整窗口大小。
+- **v0.4.0 惊喜升级**：
+  - **Apple 圆环进度条**：顶部实时展示完成圆环、逾期数、今日课程数与累计番茄专注数。
+  - **任务标星、子任务与右键快捷菜单**：`★` 标星置顶、内联子任务勾选清单，右键一键延后 2 小时 / 延后 1 天 / 专注。
+  - **macOS 风格悬浮提醒横幅**：不受 Windows 勿扰模式屏蔽，自带「延后 10 分」按钮；支持 `Ctrl+K` 自然语言速记与可视化**周课表视图**。
 - **Windows 桌面贴附 & 友好交互**：
   - **默认仅悬浮在桌面层（`桌` 模式）**：挂靠在 Windows 桌面层之后，不遮挡工作窗口、不进入任务栏 / `Alt+Tab`，且按 `Win+D` 显示桌面时依然稳稳留在桌面上；需要时也可点击顶部 `桌`/`顶` 按钮临时切换顶层置顶。
   - **开机自动启动 & 单实例防重复**：支持通过托盘菜单「开机自动启动」或 CLI (`glass-ddl autostart on`) 写入 `HKCU\...\Run`，再次启动自动唤醒已有窗口。
-  - **系统托盘常驻 & 快捷键**：点击关闭按钮自动收起到托盘，右键菜单快速显示/添加/自启/退出；支持 `Ctrl+N` 新建、`Ctrl+F` 搜索、`Esc` 关闭输入/搜索栏、`Enter` 提交。
+  - **系统托盘常驻 & 快捷键**：点击关闭按钮自动收起到托盘，右键菜单快速显示/添加/自启/退出；支持 `Ctrl+N` 新建、`Ctrl+K` 智能速记、`Ctrl+F` 搜索、`Esc` 关闭输入/搜索栏、`Enter` 提交。
 - **CLI 与桌面组件实时联动**：命令行增删改任务后，桌面悬浮窗通过文件监听自动刷新，无需重启。
 
 ## 快速开始
@@ -79,6 +83,11 @@ glass-ddl add "组会汇报" -d "明天 15:00" -t orange
 glass-ddl add "回复邮件" -d "+2h" -t blue
 glass-ddl add "整理书单"
 
+# 自然语言智能速记 / 标星 / 延后
+glass-ddl quick "明天 18:00 交实验报告 #red 每周"
+glass-ddl star a1b2
+glass-ddl snooze a1b2 120
+
 # 添加周期性日程与自定义提醒
 glass-ddl add "每日英语听力" -d "今天 21:00" -t purple -r daily --remind 15
 glass-ddl add "周报提交" -d "明天 18:00" -t orange -r weekly
@@ -124,10 +133,11 @@ glass-ddl/
 │   ├── timetable.py       # .ics/.csv/.json 课表导入器与周次过滤存储
 │   ├── win_desktop.py     # Windows 桌面层适配与开机自启注册表
 │   └── ui/
-│       ├── dialogs.py     # 课表管理与偏好设置对话框
+│       ├── dialogs.py     # 可视化周课表视图、课表管理与偏好设置对话框
 │       ├── main_window.py # 无边框悬浮主窗体、托盘与文件监听
+│       ├── notifications.py # macOS 风格桌面悬浮提醒横幅（支持延后）
 │       ├── theme.py       # Apple 浅色/深色主题与 QSS 样式表
-│       └── widgets.py     # AppleCheckBox、FocusIsland、任务/课表卡片与编辑面板
+│       └── widgets.py     # ActivityRing、AppleCheckBox、FocusIsland 与卡片组件
 ├── scripts/
 │   ├── build_exe.py       # 一键打包 dist/GlassDDL.exe
 │   ├── capture_preview.py # 渲染生成 Light/Dark 预览图

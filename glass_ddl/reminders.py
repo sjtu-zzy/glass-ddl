@@ -17,6 +17,7 @@ class AlertItem:
     title: str
     body: str
     kind: str  # "ddl_soon" | "ddl_due" | "course"
+    task_id: Optional[str] = None
 
 
 class ReminderEngine:
@@ -65,6 +66,7 @@ class ReminderEngine:
                             title=f"DDL 提醒 · {mins_left} 分钟后截止",
                             body=f"{task.title}（{task.due}）",
                             kind="ddl_soon",
+                            task_id=task.id,
                         )
                     )
             elif -2.0 <= diff_min <= 0.0:
@@ -76,6 +78,7 @@ class ReminderEngine:
                             title="DDL 已到截止时间",
                             body=f"{task.title}（{task.due}）",
                             kind="ddl_due",
+                            task_id=task.id,
                         )
                     )
 

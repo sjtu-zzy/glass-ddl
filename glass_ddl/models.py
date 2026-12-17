@@ -46,6 +46,8 @@ class Task:
     repeat: str = "none"
     remind_before_min: Optional[int] = None
     focus_sessions: int = 0
+    starred: bool = False
+    subtasks: list[dict[str, Any]] = field(default_factory=list)
     id: str = field(default_factory=new_task_id)
     created_at: str = field(default_factory=now_str)
 
@@ -68,6 +70,16 @@ class Task:
             self.focus_sessions = max(0, int(self.focus_sessions))
         except (TypeError, ValueError):
             self.focus_sessions = 0
+        self.starred = bool(self.starred)
+        cleaned_subs: list[dict[str, Any]] = []
+        for item in self.subtasks or []:
+            if isinstance(item, dict):
+                txt = str(item.get("text") or "").strip()
+                if txt:
+                    cleaned_subs.append({"text": txt, "done": bool(item.get("done", False))})
+            elif isinstance(item, str) and item.strip():
+                cleaned_subs.append({"text": item.strip(), "done": False})
+        self.subtasks = cleaned_subs
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize task into a JSON-compatible dict."""
@@ -88,6 +100,8 @@ class Task:
             repeat=str(data.get("repeat") or "none"),
             remind_before_min=int(remind_raw) if remind_raw is not None else None,
             focus_sessions=int(data.get("focus_sessions") or 0),
+            starred=bool(data.get("starred", False)),
+            subtasks=list(data.get("subtasks") or []),
             created_at=str(data.get("created_at") or now_str()),
         )
 
@@ -272,6 +286,7 @@ def sort_tasks(tasks: list[Task]) -> list[Task]:
 
     pending.sort(
         key=lambda t: (
+            not t.starred,
             t.due is None,
             t.due or "9999-12-31 23:59",
             t.created_at,
@@ -282,3 +297,72 @@ def sort_tasks(tasks: list[Task]) -> list[Task]:
         reverse=True,
     )
     return pending + done
+
+
+_TAG_HASH_RE = re.compile(r"(?:^|\s)#(blue|red|orange|purple|green)\b", re.IGNORECASE)
+_REPEAT_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("每天", "daily"),
+    ("每日", "daily"),
+    ("工作日", "weekdays"),
+    ("每周", "weekly"),
+    ("每月", "monthly"),
+)
+_QUICK_TIME_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(today|tomorrow|今天|明天)(?:\s+(\d{1,2}:\d{2}))?\s+(.+)$", re.IGNORECASE),
+    re.compile(r"^(.+?)\s+(today|tomorrow|今天|明天)(?:\s+(\d{1,2}:\d{2}))?\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(\+\d+\s*[mhdw])\s+(.+)$", re.IGNORECASE),
+    re.compile(r"^(.+?)\s+(\+\d+\s*[mhdw])\s*$", re.IGNORECASE),
+    re.compile(r"^\s*(\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s+(.+)$"),
+    re.compile(r"^(.+?)\s+(\d{4}-\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s*$"),
+    re.compile(r"^\s*(\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s+(.+)$"),
+    re.compile(r"^(.+?)\s+(\d{1,2}-\d{1,2}(?:\s+\d{1,2}:\d{2})?)\s*$"),
+)
+
+
+def smart_parse_quick_input(text: str, now: Optional[datetime] = None) -> dict[str, Any]:
+    """Parse natural quick-add input like ``明天 18:00 交实验报告 #red 每周``."""
+    work = text.strip()
+    tag = "blue"
+    repeat = "none"
+    due: Optional[str] = None
+
+    m_tag = _TAG_HASH_RE.search(work)
+    if m_tag:
+        tag = m_tag.group(1).lower()
+        work = (work[:m_tag.start()] + " " + work[m_tag.end():]).strip()
+
+    for kw, rep in _REPEAT_KEYWORDS:
+        if kw in work:
+            repeat = rep
+            work = re.sub(rf"\s*{re.escape(kw)}\s*", " ", work).strip()
+            break
+
+    for idx, pat in enumerate(_QUICK_TIME_PATTERNS):
+        m = pat.match(work)
+        if not m:
+            continue
+        if idx == 0:
+            due_expr = f"{m.group(1)} {m.group(2)}" if m.group(2) else m.group(1)
+            candidate_title = m.group(3).strip()
+        elif idx == 1:
+            candidate_title = m.group(1).strip()
+            due_expr = f"{m.group(2)} {m.group(3)}" if m.group(3) else m.group(2)
+        elif idx in (2, 4, 6):
+            due_expr = m.group(1)
+            candidate_title = m.group(2).strip()
+        else:
+            candidate_title = m.group(1).strip()
+            due_expr = m.group(2)
+        try:
+            due = parse_due(due_expr, now=now)
+            work = candidate_title
+            break
+        except ValueError:
+            due = None
+
+    return {
+        "title": work or text.strip(),
+        "due": due,
+        "tag": tag,
+        "repeat": repeat,
+    }

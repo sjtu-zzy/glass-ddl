@@ -1,4 +1,4 @@
-"""Apple-style dialogs for timetable management and application settings."""
+"""Apple-style dialogs for visual weekly timetable grid, import/management, and settings."""
 
 from __future__ import annotations
 
@@ -7,7 +7,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -24,11 +25,13 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import win_desktop
+from ..models import Task
 from ..storage import ConfigStore, TaskStore
 from ..timetable import (
     CourseItem,
@@ -39,11 +42,97 @@ from ..timetable import (
     import_timetable_file,
     parse_weeks_expr,
 )
-from .theme import build_stylesheet
+from .theme import TAG_COLORS, build_stylesheet
+
+
+class WeeklyGridWidget(QWidget):
+    """Apple Calendar-style Mon-Sun visual timetable grid."""
+
+    def __init__(self, theme_name: str = "light", parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._courses: list[CourseItem] = []
+        self._theme = theme_name
+        self.setMinimumSize(500, 340)
+
+    def set_courses(self, courses: list[CourseItem]) -> None:
+        self._courses = list(courses)
+        self.update()
+
+    @staticmethod
+    def _to_hours(hhmm: str) -> float:
+        try:
+            h, m = map(int, hhmm.split(":"))
+            return h + m / 60.0
+        except ValueError:
+            return 8.0
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        dark = self._theme == "dark"
+
+        left_w = 42
+        top_h = 26
+        w = self.width() - left_w - 8
+        h = self.height() - top_h - 8
+        col_w = w / 7.0
+        start_h, end_h = 8.0, 22.0
+        span_h = end_h - start_h
+
+        grid_pen = QPen(QColor(255, 255, 255, 24) if dark else QColor(60, 60, 67, 24), 1)
+        text_color = QColor("#F5F5F7") if dark else QColor("#1D1D1F")
+        muted_color = QColor("#98989D") if dark else QColor("#6E6E73")
+
+        # Day headers
+        hdr_font = QFont("Segoe UI", 9, QFont.Bold)
+        painter.setFont(hdr_font)
+        for day in range(1, 8):
+            x = left_w + (day - 1) * col_w
+            painter.setPen(text_color)
+            painter.drawText(QRectF(x, 0, col_w, top_h), Qt.AlignCenter, WEEKDAY_NAMES_ZH[day])
+            painter.setPen(grid_pen)
+            painter.drawLine(int(x), top_h, int(x), top_h + h)
+
+        # Hour lines
+        hr_font = QFont("Segoe UI", 8)
+        painter.setFont(hr_font)
+        for hr in range(8, 23, 2):
+            y = top_h + ((hr - start_h) / span_h) * h
+            painter.setPen(muted_color)
+            painter.drawText(QRectF(0, y - 8, left_w - 6, 16), Qt.AlignRight | Qt.AlignVCenter, f"{hr:02d}:00")
+            painter.setPen(grid_pen)
+            painter.drawLine(left_w, int(y), left_w + int(w), int(y))
+
+        # Course blocks
+        block_font = QFont("Segoe UI", 8, QFont.Bold)
+        sub_font = QFont("Segoe UI", 7)
+        for c in self._courses:
+            sh = max(start_h, min(end_h - 0.5, self._to_hours(c.start_time)))
+            eh = max(sh + 0.5, min(end_h, self._to_hours(c.end_time)))
+            x = left_w + (c.weekday - 1) * col_w + 2
+            y = top_h + ((sh - start_h) / span_h) * h + 1
+            bh = ((eh - sh) / span_h) * h - 2
+            bw = col_w - 4
+
+            base_col = QColor(TAG_COLORS.get(c.color, "#007AFF"))
+            fill_col = QColor(base_col.red(), base_col.green(), base_col.blue(), 46 if dark else 34)
+            painter.setPen(QPen(base_col, 1.2))
+            painter.setBrush(fill_col)
+            rect = QRectF(x, y, bw, max(18.0, bh))
+            painter.drawRoundedRect(rect, 7, 7)
+
+            painter.setPen(text_color)
+            painter.setFont(block_font)
+            inner = rect.adjusted(4, 3, -4, -3)
+            painter.drawText(inner, Qt.AlignTop | Qt.TextWordWrap, c.name)
+            if bh >= 34 and c.location:
+                painter.setPen(muted_color)
+                painter.setFont(sub_font)
+                painter.drawText(inner, Qt.AlignBottom | Qt.TextSingleLine, c.location)
 
 
 class TimetableDialog(QDialog):
-    """Manage weekly courses and import .ics / .csv / .json timetables."""
+    """Manage weekly courses, view visual grid, and import .ics / .csv / .json timetables."""
 
     def __init__(
         self,
@@ -53,18 +142,18 @@ class TimetableDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
         self.timetable_store = timetable_store
         self.semester_start = semester_start
         self.setObjectName("glassDialog")
         self.setWindowTitle("GlassDDL · 课表导入与管理")
-        self.resize(540, 560)
+        self.resize(620, 590)
         self.setStyleSheet(build_stylesheet(theme_name))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        # Import / Template toolbar
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
 
@@ -89,8 +178,21 @@ class TimetableDialog(QDialog):
         top_bar.addStretch(1)
         root.addLayout(top_bar)
 
-        # Course list
-        list_group = QGroupBox("当前已导入课程", self)
+        tabs = QTabWidget(self)
+        # Tab 1: Visual Weekly Grid
+        grid_tab = QWidget(tabs)
+        grid_layout = QVBoxLayout(grid_tab)
+        grid_layout.setContentsMargins(6, 8, 6, 6)
+        self.weekly_grid = WeeklyGridWidget(theme_name=theme_name, parent=grid_tab)
+        grid_layout.addWidget(self.weekly_grid)
+        tabs.addTab(grid_tab, "周课表视图")
+
+        # Tab 2: List & Manual add
+        manage_tab = QWidget(tabs)
+        manage_layout = QVBoxLayout(manage_tab)
+        manage_layout.setSpacing(10)
+
+        list_group = QGroupBox("当前已导入课程", manage_tab)
         list_layout = QVBoxLayout(list_group)
         list_layout.setSpacing(8)
 
@@ -109,10 +211,9 @@ class TimetableDialog(QDialog):
         list_actions.addWidget(clear_btn)
         list_actions.addStretch(1)
         list_layout.addLayout(list_actions)
-        root.addWidget(list_group, 1)
+        manage_layout.addWidget(list_group, 1)
 
-        # Manual add course
-        add_group = QGroupBox("手动添加一门课", self)
+        add_group = QGroupBox("手动添加一门课", manage_tab)
         form = QFormLayout(add_group)
         form.setSpacing(8)
 
@@ -166,8 +267,10 @@ class TimetableDialog(QDialog):
         add_btn.clicked.connect(self._on_add_course)
         add_btn_row.addWidget(add_btn)
         form.addRow("", add_btn_row)
+        manage_layout.addWidget(add_group)
 
-        root.addWidget(add_group)
+        tabs.addTab(manage_tab, "列表与手动管理")
+        root.addWidget(tabs, 1)
 
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -180,8 +283,10 @@ class TimetableDialog(QDialog):
         self._reload_list()
 
     def _reload_list(self) -> None:
+        courses = self.timetable_store.load()
+        self.weekly_grid.set_courses(courses)
         self.course_list.clear()
-        for c in self.timetable_store.load():
+        for c in courses:
             wd = WEEKDAY_NAMES_ZH.get(c.weekday, f"周{c.weekday}")
             loc = f" · {c.location}" if c.location else ""
             wk = f" · 周{c.weeks[0]}-{c.weeks[-1]}" if len(c.weeks) > 1 else ""
@@ -284,7 +389,7 @@ class TimetableDialog(QDialog):
 
 
 class SettingsDialog(QDialog):
-    """Preferences dialog for reminders, semester start, focus duration, autostart, and backup."""
+    """Preferences dialog for reminders, semester start, focus duration, autostart, and backup/restore."""
 
     def __init__(
         self,
@@ -295,6 +400,7 @@ class SettingsDialog(QDialog):
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
+        self.setWindowFlags(Qt.Dialog | Qt.WindowCloseButtonHint)
         self.cfg = dict(cfg)
         self.task_store = task_store
         self.timetable_store = timetable_store
@@ -302,19 +408,18 @@ class SettingsDialog(QDialog):
 
         self.setObjectName("glassDialog")
         self.setWindowTitle("GlassDDL · 偏好设置")
-        self.resize(410, 440)
+        self.resize(420, 460)
         self.setStyleSheet(build_stylesheet(self.cfg.get("theme", "light")))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        # Reminders group
         rem_group = QGroupBox("智能提醒", self)
         rem_form = QFormLayout(rem_group)
         rem_form.setSpacing(8)
 
-        self.rem_enabled_chk = QCheckBox("开启桌面通知提醒（托盘气泡）", rem_group)
+        self.rem_enabled_chk = QCheckBox("开启桌面悬浮提醒卡片与托盘气泡", rem_group)
         self.rem_enabled_chk.setChecked(bool(self.cfg.get("reminders_enabled", True)))
         rem_form.addRow(self.rem_enabled_chk)
 
@@ -337,7 +442,6 @@ class SettingsDialog(QDialog):
         rem_form.addRow("上课提前提醒", self.course_min_spin)
         root.addWidget(rem_group)
 
-        # Semester & Focus group
         other_group = QGroupBox("课表周次与专注计时", self)
         other_form = QFormLayout(other_group)
         other_form.setSpacing(8)
@@ -375,7 +479,6 @@ class SettingsDialog(QDialog):
         other_form.addRow("番茄专注时长", self.focus_combo)
         root.addWidget(other_group)
 
-        # System & Backup group
         sys_group = QGroupBox("系统与数据", self)
         sys_layout = QVBoxLayout(sys_group)
         sys_layout.setSpacing(8)
@@ -388,15 +491,19 @@ class SettingsDialog(QDialog):
         sys_layout.addWidget(self.autostart_chk)
 
         backup_row = QHBoxLayout()
-        export_btn = QPushButton("导出全部数据备份 (.json)", sys_group)
+        export_btn = QPushButton("导出备份 (.json)", sys_group)
         export_btn.setObjectName("secondaryBtn")
         export_btn.clicked.connect(self._export_backup)
         backup_row.addWidget(export_btn)
+
+        restore_btn = QPushButton("恢复备份 (.json)", sys_group)
+        restore_btn.setObjectName("secondaryBtn")
+        restore_btn.clicked.connect(self._restore_backup)
+        backup_row.addWidget(restore_btn)
         backup_row.addStretch(1)
         sys_layout.addLayout(backup_row)
         root.addWidget(sys_group)
 
-        # Save / Cancel
         footer = QHBoxLayout()
         footer.addStretch(1)
         cancel_btn = QPushButton("取消", self)
@@ -427,6 +534,38 @@ class SettingsDialog(QDialog):
         }
         Path(out_path).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         QMessageBox.information(self, "备份成功", f"已导出到：\n{out_path}")
+
+    def _restore_backup(self) -> None:
+        in_path, _ = QFileDialog.getOpenFileName(
+            self,
+            "选择要恢复的备份文件",
+            str(Path.home()),
+            "JSON 文件 (*.json)",
+        )
+        if not in_path:
+            return
+        try:
+            payload = json.loads(Path(in_path).read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("无效的备份文件格式")
+            tasks_raw = payload.get("tasks", [])
+            tt_raw = payload.get("timetable", [])
+            tasks = [Task.from_dict(item) for item in tasks_raw if isinstance(item, dict)]
+            courses = [CourseItem.from_dict(item) for item in tt_raw if isinstance(item, dict)]
+        except Exception as exc:
+            QMessageBox.warning(self, "恢复失败", f"无法解析备份文件：{exc}")
+            return
+
+        ans = QMessageBox.question(
+            self,
+            "确认恢复",
+            f"将从备份恢复 {len(tasks)} 条日程和 {len(courses)} 条课程（覆盖当前数据），是否继续？",
+        )
+        if ans != QMessageBox.Yes:
+            return
+        self.task_store.save(tasks)
+        self.timetable_store.save(courses)
+        QMessageBox.information(self, "恢复成功", "数据已从备份恢复。")
 
     def _on_save(self) -> None:
         self.cfg["reminders_enabled"] = self.rem_enabled_chk.isChecked()

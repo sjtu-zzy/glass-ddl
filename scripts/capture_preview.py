@@ -27,11 +27,19 @@ def _seed_tasks(store: TaskStore) -> str:
     t_soon = (now + timedelta(days=2, hours=3)).strftime(DUE_FMT)
     t_later = (now + timedelta(days=5)).strftime(DUE_FMT)
 
-    store.add_task("提交算法实验报告", due=t_overdue, tag="red", note="CS204 · PDF 终稿")
+    t1 = store.add_task(
+        "提交算法实验报告",
+        due=t_overdue,
+        tag="red",
+        note="CS204 · PDF 终稿",
+        starred=True,
+        subtasks=[{"text": "核对实验表格", "done": True}, {"text": "导出 PDF", "done": False}],
+    )
     t2 = store.add_task("组会 Slides 终审", due=t_today, tag="orange", note="下午四点前", repeat="weekly")
     store.increment_focus(t2.id)
     store.add_task("数据标注阶段验收", due=t_soon, tag="blue", note="核对 500 条样本")
-    store.add_task("每日英语听力打卡", due=t_later, tag="purple", repeat="daily")
+    t_done = store.add_task("每日英语听力打卡", due=t_later, tag="purple", repeat="daily")
+    store.set_completed(t_done.id, True)
     return t2.id
 
 
@@ -71,8 +79,8 @@ def _render_card(
     cfg_store = ConfigStore(sub)
     cfg = cfg_store.load()
     cfg["theme"] = theme
-    cfg["width"] = 398
-    cfg["height"] = 560
+    cfg["width"] = 408
+    cfg["height"] = 610
     cfg_store.save(cfg)
 
     win = FloatingDDLWindow(

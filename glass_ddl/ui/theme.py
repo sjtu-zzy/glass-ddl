@@ -142,10 +142,89 @@ def build_stylesheet(theme_name: str) -> str:
         font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
     }}
 
-    QFrame#card {{
+    QFrame#card, QFrame#notifCard {{
         background-color: {p.card_bg};
         border: 1px solid {p.card_border};
         border-radius: 22px;
+    }}
+    QFrame#notifCard {{
+        border-radius: 18px;
+    }}
+    QLabel#notifTitle {{
+        color: {p.text_primary};
+        font-size: 13px;
+        font-weight: 700;
+        background: transparent;
+    }}
+    QLabel#notifBody {{
+        color: {p.text_secondary};
+        font-size: 12px;
+        background: transparent;
+    }}
+
+    QFrame#activityStrip {{
+        background-color: {p.row_bg};
+        border: 1px solid {p.row_border};
+        border-radius: 13px;
+    }}
+    QLabel#activityTitle {{
+        color: {p.text_primary};
+        font-size: 12px;
+        font-weight: 700;
+        background: transparent;
+    }}
+    QLabel#activitySub {{
+        color: {p.text_secondary};
+        font-size: 10.5px;
+        background: transparent;
+    }}
+    QLabel#statChip {{
+        background-color: {p.pill_track_bg};
+        color: {p.text_secondary};
+        border-radius: 8px;
+        padding: 2px 7px;
+        font-size: 10.5px;
+        font-weight: 600;
+    }}
+    QLabel#statChipUrgent {{
+        background-color: rgba(255, 59, 48, 36);
+        color: {"#FF6961" if theme_name == "dark" else "#D70015"};
+        border-radius: 8px;
+        padding: 2px 7px;
+        font-size: 10.5px;
+        font-weight: 600;
+    }}
+    QPushButton#starBtn {{
+        background: transparent;
+        color: {p.text_muted};
+        border: none;
+        border-radius: 9px;
+        font-size: 12px;
+        min-width: 18px;
+        max-width: 18px;
+        min-height: 18px;
+        max-height: 18px;
+        padding: 0px;
+    }}
+    QPushButton#starBtn[starred="true"] {{
+        color: #FF9500;
+    }}
+    QPushButton#starBtn:hover {{
+        color: #FF9500;
+    }}
+    QCheckBox#subtaskCheck {{
+        color: {p.text_secondary};
+        font-size: 11px;
+        spacing: 5px;
+        background: transparent;
+    }}
+    QLabel#subtaskBadge {{
+        background-color: rgba(0, 122, 255, 24);
+        color: {p.accent};
+        border-radius: 6px;
+        padding: 1px 5px;
+        font-size: 10px;
+        font-weight: 600;
     }}
 
     QDialog#glassDialog {{
