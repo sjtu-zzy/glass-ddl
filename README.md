@@ -12,15 +12,27 @@
   - 自动按截止时间排序，实时计算语义化倒计时胶囊（已逾期 / 24h 内紧急 / 72h 内临近 / 常规 / 无截止）。
   - 内联添加与编辑面板（双击任务即可编辑），支持 `今天`、`明天`、`+3天`、`无截止` 快捷预设及日历时间选择器。
   - 单击右上角 `−` 可折叠成单行「下一项 DDL」迷你胶囊，不占桌面空间。
-- **桌面友好交互**：
-  - 支持窗口拖拽、桌面置顶开关（记住位置与偏好）。
-  - 系统托盘常驻（点击关闭按钮自动收起到托盘，右键菜单快速显示/添加/退出）。
-  - 快捷键：`Ctrl+N` 快速新建，`Esc` 关闭输入面板，`Enter` 提交。
+- **Windows 桌面贴附 & 友好交互**：
+  - **默认仅悬浮在桌面层（`桌` 模式）**：挂靠在 Windows 桌面层之后，不遮挡工作窗口、不进入任务栏 / `Alt+Tab`，且按 `Win+D` 显示桌面时依然稳稳留在桌面上；需要时也可点击顶部 `桌`/`顶` 按钮临时切换顶层置顶。
+  - **开机自动启动 & 单实例防重复**：支持通过托盘菜单「开机自动启动」或 CLI (`glass-ddl autostart on`) 写入 `HKCU\...\Run`，再次启动自动唤醒已有窗口。
+  - **系统托盘常驻 & 快捷键**：点击关闭按钮自动收起到托盘，右键菜单快速显示/添加/自启/退出；支持 `Ctrl+N` 新建、`Esc` 关闭输入面板、`Enter` 提交。
 - **CLI 与桌面组件实时联动**：命令行增删改任务后，桌面悬浮窗通过文件监听自动刷新，无需重启。
 
 ## 快速开始
 
-### 1. 安装依赖
+### 方式 A：直接下载 Windows 独立 `.exe`（推荐）
+
+前往 [GitHub Releases](https://github.com/sjtu-zzy/glass-ddl/releases) 下载 `GlassDDL.exe`，双击即可作为桌面小组件运行；右键系统托盘图标可一键勾选 **「开机自动启动」**。
+
+如需本地自行打包 `.exe`：
+
+```bash
+pip install pyinstaller -r requirements.txt
+python scripts/build_exe.py
+# 输出位于 dist/GlassDDL.exe
+```
+
+### 方式 B：从源码运行 / 安装 CLI
 
 要求 Python >= 3.10：
 
@@ -68,6 +80,11 @@ glass-ddl rm a1b2
 
 # 清理所有已完成任务
 glass-ddl clear-done
+
+# 管理 Windows 开机自动启动
+glass-ddl autostart on
+glass-ddl autostart status
+glass-ddl autostart off
 ```
 
 > 数据与窗口配置默认保存在 `~/.glass_ddl/`（`tasks.json` 与 `config.json`），可通过环境变量 `GLASS_DDL_HOME` 自定义存储目录。
@@ -80,14 +97,18 @@ glass-ddl/
 │   ├── __init__.py
 │   ├── __main__.py        # python -m glass_ddl 入口
 │   ├── cli.py             # 命令行子命令实现
+│   ├── launcher.py        # PyInstaller EXE 打包入口
 │   ├── models.py          # Task 数据结构、时间解析、倒计时与排序
 │   ├── storage.py         # 原子化 JSON 读写与配置管理
+│   ├── win_desktop.py     # Windows 桌面层适配与开机自启注册表
 │   └── ui/
 │       ├── main_window.py # 无边框悬浮主窗体、托盘与文件监听
 │       ├── theme.py       # Apple 浅色/深色主题与 QSS 样式表
 │       └── widgets.py     # AppleCheckBox、任务行卡片、内联编辑面板
 ├── scripts/
-│   └── capture_preview.py # 渲染生成 Light/Dark 预览图
+│   ├── build_exe.py       # 一键打包 dist/GlassDDL.exe
+│   ├── capture_preview.py # 渲染生成 Light/Dark 预览图
+│   └── make_icon.py       # 生成多尺寸 Windows 应用图标
 ├── tests/
 │   └── test_core.py       # 核心逻辑与 CLI 单元测试
 ├── pyproject.toml

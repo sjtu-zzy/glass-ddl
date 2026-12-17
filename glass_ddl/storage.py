@@ -185,7 +185,7 @@ class TaskStore:
 DEFAULT_CONFIG: dict[str, Any] = {
     "theme": "light",
     "opacity": 0.95,
-    "pinned": True,
+    "pinned": False,
     "collapsed": False,
     "x": None,
     "y": None,

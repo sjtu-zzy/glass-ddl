@@ -6,6 +6,7 @@ import argparse
 import sys
 from typing import Optional
 
+from . import win_desktop
 from .models import VALID_TAGS, countdown_info
 from .storage import TaskStore
 
@@ -51,6 +52,13 @@ def _build_parser() -> argparse.ArgumentParser:
     rm_p.add_argument("id", help="任务 ID 或前缀")
 
     sub.add_parser("clear-done", help="清理所有已完成任务")
+
+    auto_p = sub.add_parser("autostart", help="管理 Windows 开机自动启动")
+    auto_p.add_argument(
+        "action",
+        choices=("on", "off", "status"),
+        help="on 开启自启，off 关闭自启，status 查看状态",
+    )
     return parser
 
 
@@ -115,6 +123,24 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.command == "clear-done":
             removed = store.clear_completed()
             print(f"已清理 {removed} 条已完成任务。")
+            return 0
+
+        if args.command == "autostart":
+            if not win_desktop.IS_WINDOWS:
+                print("当前非 Windows 系统，不支持注册表开机自启。")
+                return 0
+            if args.action == "on":
+                cmd = win_desktop.set_autostart(True)
+                print(f"已开启开机自启: {cmd}")
+            elif args.action == "off":
+                win_desktop.set_autostart(False)
+                print("已关闭开机自启。")
+            else:
+                cmd = win_desktop.get_autostart_registered_command()
+                if cmd:
+                    print(f"开机自启状态: 已开启 ({cmd})")
+                else:
+                    print("开机自启状态: 未开启")
             return 0
 
     except (ValueError, KeyError) as exc:

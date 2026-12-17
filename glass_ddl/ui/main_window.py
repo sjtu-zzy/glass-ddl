@@ -6,7 +6,7 @@ import sys
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QFileSystemWatcher, QPoint, Qt, QTimer
+from PySide6.QtCore import QFileSystemWatcher, QPoint, QRect, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -19,6 +19,7 @@ from PySide6.QtGui import (
     QPixmap,
     QShortcut,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -34,6 +35,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import win_desktop
 from ..models import Task, countdown_info
 from ..storage import ConfigStore, TaskStore
 from .theme import build_stylesheet
@@ -41,6 +43,7 @@ from .widgets import TaskComposer, TaskRowWidget
 
 _WEEKDAYS_ZH = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 _OPACITY_STEPS = (0.96, 0.86, 0.74)
+_SINGLE_INSTANCE_KEY = "GlassDDL_SingleInstance_v1"
 
 
 def create_app_icon() -> QIcon:
@@ -97,12 +100,34 @@ class FloatingDDLWindow(QWidget):
 
     def _setup_window_flags(self) -> None:
         flags = Qt.FramelessWindowHint | Qt.Tool
-        if self.cfg.get("pinned", True):
+        if self.cfg.get("pinned", False):
             flags |= Qt.WindowStaysOnTopHint
+        else:
+            flags |= Qt.WindowStaysOnBottomHint
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setWindowOpacity(float(self.cfg.get("opacity", 0.96)))
         self.setWindowTitle("GlassDDL")
+
+    def _apply_win_desktop_layer(self) -> None:
+        if self.testAttribute(Qt.WA_DontShowOnScreen):
+            return
+        pinned = bool(self.cfg.get("pinned", False))
+        win_desktop.apply_window_layer(int(self.winId()), pinned)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._apply_win_desktop_layer()
+        QTimer.singleShot(0, self._apply_win_desktop_layer)
+
+    def nativeEvent(self, eventType, message):  # noqa: N802, N803
+        if (
+            not self.cfg.get("pinned", False)
+            and not self.testAttribute(Qt.WA_DontShowOnScreen)
+            and eventType == b"windows_generic_MSG"
+        ):
+            win_desktop.enforce_bottom_on_pos_changing(int(message))
+        return super().nativeEvent(eventType, message)
 
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
@@ -149,9 +174,9 @@ class FloatingDDLWindow(QWidget):
         controls = QHBoxLayout()
         controls.setSpacing(2)
 
-        self.pin_btn = QPushButton("置", self.card)
+        self.pin_btn = QPushButton("桌", self.card)
         self.pin_btn.setObjectName("iconBtn")
-        self.pin_btn.setToolTip("切换桌面置顶")
+        self.pin_btn.setToolTip("当前：仅贴桌面显示（点击切换为顶层置顶）")
         self.pin_btn.setCursor(Qt.PointingHandCursor)
         self.pin_btn.clicked.connect(self.toggle_pinned)
         controls.addWidget(self.pin_btn)
@@ -278,7 +303,13 @@ class FloatingDDLWindow(QWidget):
             self.reload_tasks()
 
     def _update_control_states(self) -> None:
-        pinned = bool(self.cfg.get("pinned", True))
+        pinned = bool(self.cfg.get("pinned", False))
+        self.pin_btn.setText("顶" if pinned else "桌")
+        self.pin_btn.setToolTip(
+            "当前：顶层置顶显示（点击切回仅贴桌面）"
+            if pinned
+            else "当前：仅贴桌面显示（点击切换为顶层置顶）"
+        )
         self.pin_btn.setProperty("active", "true" if pinned else "false")
         self.pin_btn.style().unpolish(self.pin_btn)
         self.pin_btn.style().polish(self.pin_btn)
@@ -290,13 +321,25 @@ class FloatingDDLWindow(QWidget):
         self.collapse_btn.setText("+" if collapsed else "−")
 
     def _restore_geometry(self) -> None:
-        width = int(self.cfg.get("width") or 376)
+        width = int(self.cfg.get("width") or 392)
         height = int(self.cfg.get("height") or 540)
         self.resize(width, height)
+
+        screens = QApplication.screens()
+        union = QRect()
+        for scr in screens:
+            union = union.united(scr.availableGeometry())
 
         x = self.cfg.get("x")
         y = self.cfg.get("y")
         if isinstance(x, int) and isinstance(y, int):
+            if not union.isNull():
+                min_x = union.left()
+                max_x = max(min_x, union.right() - width + 1)
+                min_y = union.top()
+                max_y = max(min_y, union.bottom() - min(height, 160) + 1)
+                x = max(min_x, min(x, max_x))
+                y = max(min_y, min(y, max_y))
             self.move(x, y)
             return
 
@@ -354,9 +397,16 @@ class FloatingDDLWindow(QWidget):
         add_act.triggered.connect(self._tray_add_task)
         menu.addAction(add_act)
 
-        pin_act = QAction("切换置顶", menu)
+        pin_act = QAction("切换置顶 / 仅贴桌面", menu)
         pin_act.triggered.connect(self.toggle_pinned)
         menu.addAction(pin_act)
+
+        if win_desktop.IS_WINDOWS:
+            self.autostart_act = QAction("开机自动启动", menu)
+            self.autostart_act.setCheckable(True)
+            self.autostart_act.setChecked(win_desktop.is_autostart_enabled())
+            self.autostart_act.triggered.connect(self._on_toggle_autostart)
+            menu.addAction(self.autostart_act)
 
         menu.addSeparator()
         quit_act = QAction("退出 GlassDDL", menu)
@@ -366,6 +416,11 @@ class FloatingDDLWindow(QWidget):
         self._tray.setContextMenu(menu)
         self._tray.activated.connect(self._on_tray_activated)
         self._tray.show()
+
+    def _on_toggle_autostart(self, checked: bool) -> None:
+        win_desktop.set_autostart(checked)
+        if hasattr(self, "autostart_act"):
+            self.autostart_act.setChecked(win_desktop.is_autostart_enabled())
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
@@ -544,11 +599,13 @@ class FloatingDDLWindow(QWidget):
         self._save_config()
 
     def toggle_pinned(self) -> None:
-        """Toggle WindowStaysOnTopHint."""
-        pinned = not bool(self.cfg.get("pinned", True))
+        """Toggle between Windows desktop-only layer and always-on-top."""
+        pinned = not bool(self.cfg.get("pinned", False))
         self.cfg["pinned"] = pinned
         self.setWindowFlag(Qt.WindowStaysOnTopHint, pinned)
+        self.setWindowFlag(Qt.WindowStaysOnBottomHint, not pinned)
         self.show()
+        self._apply_win_desktop_layer()
         self._update_control_states()
         self._save_config()
 
@@ -580,7 +637,7 @@ class FloatingDDLWindow(QWidget):
         collapsed = bool(self.cfg.get("collapsed", False))
         self.body_widget.setVisible(not collapsed)
         self.collapsed_summary.setVisible(collapsed)
-        width = int(self.cfg.get("width") or 376)
+        width = int(self.cfg.get("width") or 392)
         if collapsed:
             self.setMinimumHeight(0)
             self.resize(width, 138)
@@ -611,6 +668,18 @@ class FloatingDDLWindow(QWidget):
         super().mouseReleaseEvent(event)
 
 
+def _notify_running_instance() -> bool:
+    """If another GlassDDL instance is running, wake it and return True."""
+    socket = QLocalSocket()
+    socket.connectToServer(_SINGLE_INSTANCE_KEY)
+    if socket.waitForConnected(250):
+        socket.write(b"SHOW")
+        socket.waitForBytesWritten(250)
+        socket.disconnectFromServer()
+        return True
+    return False
+
+
 def run_app(
     store: Optional[TaskStore] = None,
     config_store: Optional[ConfigStore] = None,
@@ -623,7 +692,26 @@ def run_app(
         app.setQuitOnLastWindowClosed(False)
         app.setWindowIcon(create_app_icon())
 
+    if _notify_running_instance():
+        return 0
+
+    QLocalServer.removeServer(_SINGLE_INSTANCE_KEY)
+    server = QLocalServer(app)
+    server.listen(_SINGLE_INSTANCE_KEY)
+
     window = FloatingDDLWindow(store=store, config_store=config_store)
+
+    def _on_new_connection() -> None:
+        conn = server.nextPendingConnection()
+        if conn is None:
+            return
+        conn.readyRead.connect(lambda: None)
+        window.show()
+        window._apply_win_desktop_layer()
+        window.raise_()
+        conn.deleteLater()
+
+    server.newConnection.connect(_on_new_connection)
     window.show()
     if owns_app:
         return app.exec()

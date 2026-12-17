@@ -10,9 +10,10 @@ from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
 
+from glass_ddl import win_desktop
 from glass_ddl.cli import main as cli_main
 from glass_ddl.models import Task, countdown_info, parse_due, sort_tasks
-from glass_ddl.storage import ConfigStore, TaskStore
+from glass_ddl.storage import ConfigStore, DEFAULT_CONFIG, TaskStore
 
 
 class TestModels(unittest.TestCase):
@@ -107,15 +108,28 @@ class TestStorageAndCLI(unittest.TestCase):
         self.assertEqual(store.list_tasks("all"), [])
 
     def test_config_store(self) -> None:
+        self.assertFalse(DEFAULT_CONFIG["pinned"])
         cfg_store = ConfigStore(self.tmp_path)
         cfg = cfg_store.load()
         self.assertEqual(cfg["theme"], "light")
+        self.assertFalse(cfg["pinned"])
         cfg["theme"] = "dark"
         cfg["opacity"] = 0.86
         cfg_store.save(cfg)
         reloaded = cfg_store.load()
         self.assertEqual(reloaded["theme"], "dark")
         self.assertAlmostEqual(reloaded["opacity"], 0.86)
+
+    def test_autostart_command_and_cli_status(self) -> None:
+        exe_path = self.tmp_path / "GlassDDL.exe"
+        cmd = win_desktop.get_autostart_command(exe_path)
+        self.assertEqual(cmd, f'"{exe_path.resolve()}"')
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["autostart", "status"])
+        self.assertEqual(rc, 0)
+        self.assertIn("开机自启状态", buf.getvalue())
 
     def test_cli_flow(self) -> None:
         buf = io.StringIO()
