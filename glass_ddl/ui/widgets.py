@@ -6,13 +6,13 @@ import re
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from PySide6.QtCore import QDateTime, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QDate, QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QContextMenuEvent, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
     QCheckBox,
     QComboBox,
-    QDateTimeEdit,
+    QDateEdit,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import win_desktop
 from ..models import (
     DUE_FMT,
     REPEAT_LABELS,
@@ -36,6 +37,15 @@ from ..models import (
 )
 from ..timetable import CourseItem, course_status
 from .theme import TAG_COLORS, TAG_LABELS, badge_colors, course_badge_colors
+
+
+class _TopPopupFilter(QObject):
+    """Ensure popup widgets (calendar, combo dropdown) open topmost above desktop layer."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Show and isinstance(watched, QWidget):
+            win_desktop.bring_popup_to_top(int(watched.winId()))
+        return super().eventFilter(watched, event)
 
 
 class ActivityRingWidget(QWidget):
@@ -662,19 +672,44 @@ class TaskComposer(QFrame):
         layout.addLayout(preset_row)
 
         dt_row = QHBoxLayout()
-        dt_row.setSpacing(8)
+        dt_row.setSpacing(6)
         self.ddl_check = QCheckBox("截止", self)
         self.ddl_check.setObjectName("ddlEnableCheck")
         self.ddl_check.setChecked(True)
         self.ddl_check.toggled.connect(self._on_ddl_toggled)
         dt_row.addWidget(self.ddl_check)
 
-        self.dt_edit = QDateTimeEdit(self)
-        self.dt_edit.setObjectName("composerDate")
-        self.dt_edit.setCalendarPopup(True)
-        self.dt_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
-        self.dt_edit.setDateTime(self._default_due_qdatetime())
-        dt_row.addWidget(self.dt_edit, 1)
+        self.date_edit = QDateEdit(self)
+        self.date_edit.setObjectName("composerDate")
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        dt_row.addWidget(self.date_edit, 1)
+
+        self.hour_combo = QComboBox(self)
+        self.hour_combo.setObjectName("composerCombo")
+        self.hour_combo.setEditable(True)
+        self.hour_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.hour_combo.setMaxVisibleItems(12)
+        self.hour_combo.setMaximumWidth(62)
+        for h in range(24):
+            self.hour_combo.addItem(f"{h:02d}")
+        dt_row.addWidget(self.hour_combo)
+
+        colon_lbl = QLabel(":", self)
+        colon_lbl.setObjectName("taskMeta")
+        dt_row.addWidget(colon_lbl)
+
+        self.minute_combo = QComboBox(self)
+        self.minute_combo.setObjectName("composerCombo")
+        self.minute_combo.setEditable(True)
+        self.minute_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.minute_combo.setMaxVisibleItems(13)
+        self.minute_combo.setMaximumWidth(62)
+        for m in (0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 59):
+            self.minute_combo.addItem(f"{m:02d}")
+        dt_row.addWidget(self.minute_combo)
+
+        self._set_due_datetime(self._default_due_datetime())
         layout.addLayout(dt_row)
 
         opt_row = QHBoxLayout()
@@ -695,6 +730,13 @@ class TaskComposer(QFrame):
         self.remind_combo.addItem("🔕 关闭提醒", -1)
         opt_row.addWidget(self.remind_combo, 1)
         layout.addLayout(opt_row)
+
+        self._popup_filter = _TopPopupFilter(self)
+        cal = self.date_edit.calendarWidget()
+        if cal is not None:
+            cal.window().installEventFilter(self._popup_filter)
+        for combo in (self.hour_combo, self.minute_combo, self.repeat_combo, self.remind_combo):
+            combo.view().window().installEventFilter(self._popup_filter)
 
         footer = QHBoxLayout()
         footer.setSpacing(6)
@@ -723,22 +765,17 @@ class TaskComposer(QFrame):
         layout.addLayout(footer)
 
     @staticmethod
-    def _default_due_qdatetime() -> QDateTime:
+    def _default_due_datetime() -> datetime:
         now = datetime.now()
         default_dt = datetime(now.year, now.month, now.day, 23, 59)
         if default_dt < now:
             default_dt += timedelta(days=1)
-        return QDateTime(
-            default_dt.year,
-            default_dt.month,
-            default_dt.day,
-            default_dt.hour,
-            default_dt.minute,
-            0,
-        )
+        return default_dt
 
     def _on_ddl_toggled(self, enabled: bool) -> None:
-        self.dt_edit.setEnabled(enabled)
+        self.date_edit.setEnabled(enabled)
+        self.hour_combo.setEnabled(enabled)
+        self.minute_combo.setEnabled(enabled)
 
     def _select_tag(self, tag: str) -> None:
         self._selected_tag = tag
@@ -747,9 +784,17 @@ class TaskComposer(QFrame):
 
     def _set_due_datetime(self, dt: datetime) -> None:
         self.ddl_check.setChecked(True)
-        self.dt_edit.setDateTime(
-            QDateTime(dt.year, dt.month, dt.day, dt.hour, dt.minute, 0)
-        )
+        self.date_edit.setDate(QDate(dt.year, dt.month, dt.day))
+        self.hour_combo.setCurrentText(f"{dt.hour:02d}")
+        self.minute_combo.setCurrentText(f"{dt.minute:02d}")
+
+    @staticmethod
+    def _parse_int_clamped(text: str, lo: int, hi: int, fallback: int) -> int:
+        try:
+            val = int(text.strip())
+        except ValueError:
+            return fallback
+        return max(lo, min(hi, val))
 
     def _preset_today(self) -> None:
         now = datetime.now()
@@ -774,8 +819,7 @@ class TaskComposer(QFrame):
         self.note_input.clear()
         self.subtasks_input.clear()
         self.star_check.setChecked(False)
-        self.ddl_check.setChecked(True)
-        self.dt_edit.setDateTime(self._default_due_qdatetime())
+        self._set_due_datetime(self._default_due_datetime())
         self.repeat_combo.setCurrentIndex(0)
         self.remind_combo.setCurrentIndex(0)
         self._select_tag("blue")
@@ -828,7 +872,10 @@ class TaskComposer(QFrame):
             return
         due_str: Optional[str] = None
         if self.ddl_check.isChecked():
-            due_str = self.dt_edit.dateTime().toPython().strftime(DUE_FMT)
+            d = self.date_edit.date()
+            hr = self._parse_int_clamped(self.hour_combo.currentText(), 0, 23, 23)
+            mn = self._parse_int_clamped(self.minute_combo.currentText(), 0, 59, 59)
+            due_str = datetime(d.year(), d.month(), d.day(), hr, mn).strftime(DUE_FMT)
         self.submitted.emit(
             {
                 "task_id": self._editing_task_id,

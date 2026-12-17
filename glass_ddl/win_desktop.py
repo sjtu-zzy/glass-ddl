@@ -166,6 +166,21 @@ def enforce_bottom_on_pos_changing(msg_ptr: int) -> bool:
     return False
 
 
+def bring_popup_to_top(hwnd: int) -> None:
+    """Ensure calendar/combo popups appear above desktop-pinned widgets."""
+    if not IS_WINDOWS or not hwnd:
+        return
+    _user32.SetWindowPos(
+        hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+    )
+
+
 def get_autostart_command(target_exe: Optional[Path] = None) -> str:
     """Build the command string registered under HKCU Run."""
     if target_exe is not None:
