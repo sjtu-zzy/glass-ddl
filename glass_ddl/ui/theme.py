@@ -558,12 +558,86 @@ def build_stylesheet(theme_name: str) -> str:
         border-radius: 9px;
         padding: 4px 8px;
         font-size: 11.5px;
+        min-height: 22px;
+    }}
+    QDateEdit#composerDate::drop-down, QComboBox#composerCombo::drop-down {{
+        subcontrol-origin: padding;
+        subcontrol-position: center right;
+        width: 16px;
+        border: none;
+        background: transparent;
+    }}
+    QComboBox#composerCombo QLineEdit {{
+        background: transparent;
+        color: {p.text_primary};
+        border: none;
+        padding: 0px;
+        margin: 0px;
     }}
     QComboBox#composerCombo QAbstractItemView {{
         background-color: {p.dialog_bg};
         color: {p.text_primary};
+        border: 1px solid {p.input_border};
+        border-radius: 8px;
+        padding: 2px;
         selection-background-color: {p.accent};
         selection-color: #FFFFFF;
+        outline: none;
+    }}
+
+    QCalendarWidget {{
+        background-color: {"#2C2C2E" if theme_name == "dark" else "#FFFFFF"};
+        color: {p.text_primary};
+        border: 1px solid {p.input_border};
+        border-radius: 10px;
+    }}
+    QCalendarWidget QWidget {{
+        alternate-background-color: {"#242426" if theme_name == "dark" else "#F5F5F7"};
+        color: {p.text_primary};
+    }}
+    QCalendarWidget QWidget#qt_calendar_navigationbar {{
+        background-color: {"#1C1C1E" if theme_name == "dark" else "#F2F2F7"};
+        border-bottom: 1px solid {p.divider};
+        padding: 4px;
+    }}
+    QCalendarWidget QToolButton {{
+        color: {p.text_primary};
+        background-color: transparent;
+        border: none;
+        border-radius: 6px;
+        padding: 4px 8px;
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    QCalendarWidget QToolButton:hover {{
+        background-color: {btn_hover};
+    }}
+    QCalendarWidget QToolButton::menu-indicator {{
+        image: none;
+        width: 0px;
+    }}
+    QCalendarWidget QMenu {{
+        background-color: {p.dialog_bg};
+        color: {p.text_primary};
+        border: 1px solid {p.input_border};
+    }}
+    QCalendarWidget QSpinBox {{
+        background-color: {p.input_bg};
+        color: {p.text_primary};
+        border: 1px solid {p.input_border};
+        border-radius: 6px;
+        padding: 2px 6px;
+        selection-background-color: {p.accent};
+    }}
+    QCalendarWidget QAbstractItemView:enabled {{
+        background-color: {"#2C2C2E" if theme_name == "dark" else "#FFFFFF"};
+        color: {p.text_primary};
+        selection-background-color: {p.accent};
+        selection-color: #FFFFFF;
+        outline: none;
+    }}
+    QCalendarWidget QAbstractItemView:disabled {{
+        color: {p.text_muted};
     }}
 
     QPushButton#presetBtn {{

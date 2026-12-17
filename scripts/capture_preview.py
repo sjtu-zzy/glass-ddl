@@ -94,8 +94,8 @@ def _render_card(
         win.focus_island.start_for_task(focus_tid, "组会 Slides 终审", auto_start=False)
         win._update_control_states()
     if timetable_tab:
-        win.filter_buttons["timetable"].setChecked(True)
-        win._set_filter("timetable")
+        win.filter_buttons["schedule"].setChecked(True)
+        win._set_filter("schedule")
     win.show()
     QApplication.processEvents()
     pixmap = win.grab()

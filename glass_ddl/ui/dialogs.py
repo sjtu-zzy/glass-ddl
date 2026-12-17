@@ -289,8 +289,7 @@ class TimetableDialog(QDialog):
         for c in courses:
             wd = WEEKDAY_NAMES_ZH.get(c.weekday, f"周{c.weekday}")
             loc = f" · {c.location}" if c.location else ""
-            wk = f" · 周{c.weeks[0]}-{c.weeks[-1]}" if len(c.weeks) > 1 else ""
-            item = QListWidgetItem(f"{wd} {c.start_time}-{c.end_time} | {c.name}{loc}{wk}")
+            item = QListWidgetItem(f"{wd} {c.start_time}-{c.end_time} | {c.name}{loc}")
             item.setData(Qt.UserRole, c.id)
             self.course_list.addItem(item)
 
@@ -442,32 +441,9 @@ class SettingsDialog(QDialog):
         rem_form.addRow("上课提前提醒", self.course_min_spin)
         root.addWidget(rem_group)
 
-        other_group = QGroupBox("课表周次与专注计时", self)
+        other_group = QGroupBox("专注计时", self)
         other_form = QFormLayout(other_group)
         other_form.setSpacing(8)
-
-        sem_row = QHBoxLayout()
-        self.sem_chk = QCheckBox("启用学期第1周日期", other_group)
-        sem_val = self.cfg.get("semester_start")
-        self.sem_chk.setChecked(bool(sem_val))
-        sem_row.addWidget(self.sem_chk)
-
-        self.sem_date = QDateEdit(other_group)
-        self.sem_date.setObjectName("composerDate")
-        self.sem_date.setCalendarPopup(True)
-        self.sem_date.setDisplayFormat("yyyy-MM-dd")
-        if sem_val:
-            try:
-                dt = datetime.strptime(sem_val, "%Y-%m-%d").date()
-                self.sem_date.setDate(QDate(dt.year, dt.month, dt.day))
-            except ValueError:
-                self.sem_date.setDate(QDate.currentDate())
-        else:
-            self.sem_date.setDate(QDate.currentDate())
-        self.sem_date.setEnabled(self.sem_chk.isChecked())
-        self.sem_chk.toggled.connect(self.sem_date.setEnabled)
-        sem_row.addWidget(self.sem_date, 1)
-        other_form.addRow(sem_row)
 
         self.focus_combo = QComboBox(other_group)
         self.focus_combo.setObjectName("composerCombo")
@@ -573,10 +549,7 @@ class SettingsDialog(QDialog):
         self.cfg["remind_before_min"] = self.ddl_min_spin.value()
         self.cfg["course_remind_min"] = self.course_min_spin.value()
         self.cfg["focus_minutes"] = int(self.focus_combo.currentData())
-        if self.sem_chk.isChecked():
-            self.cfg["semester_start"] = self.sem_date.date().toString("yyyy-MM-dd")
-        else:
-            self.cfg["semester_start"] = None
+        self.cfg["semester_start"] = None
 
         if win_desktop.IS_WINDOWS:
             win_desktop.set_autostart(self.autostart_chk.isChecked())

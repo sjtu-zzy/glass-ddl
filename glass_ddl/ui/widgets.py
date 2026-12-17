@@ -10,6 +10,7 @@ from PySide6.QtCore import QDate, QEvent, QObject, QPointF, QRectF, Qt, QTimer, 
 from PySide6.QtGui import QAction, QColor, QContextMenuEvent, QKeyEvent, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton,
+    QCalendarWidget,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -149,7 +150,7 @@ class ActivityRingStrip(QFrame):
             self.overdue_chip.hide()
 
         if today_courses > 0:
-            self.course_chip.setText(f"课 {today_courses}")
+            self.course_chip.setText(f"日程 {today_courses}")
             self.course_chip.show()
         else:
             self.course_chip.hide()
@@ -690,7 +691,9 @@ class TaskComposer(QFrame):
         self.hour_combo.setEditable(True)
         self.hour_combo.setInsertPolicy(QComboBox.NoInsert)
         self.hour_combo.setMaxVisibleItems(12)
-        self.hour_combo.setMaximumWidth(62)
+        self.hour_combo.setFixedWidth(68)
+        if self.hour_combo.lineEdit() is not None:
+            self.hour_combo.lineEdit().setAlignment(Qt.AlignCenter)
         for h in range(24):
             self.hour_combo.addItem(f"{h:02d}")
         dt_row.addWidget(self.hour_combo)
@@ -704,7 +707,9 @@ class TaskComposer(QFrame):
         self.minute_combo.setEditable(True)
         self.minute_combo.setInsertPolicy(QComboBox.NoInsert)
         self.minute_combo.setMaxVisibleItems(13)
-        self.minute_combo.setMaximumWidth(62)
+        self.minute_combo.setFixedWidth(68)
+        if self.minute_combo.lineEdit() is not None:
+            self.minute_combo.lineEdit().setAlignment(Qt.AlignCenter)
         for m in (0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 59):
             self.minute_combo.addItem(f"{m:02d}")
         dt_row.addWidget(self.minute_combo)
@@ -734,7 +739,12 @@ class TaskComposer(QFrame):
         self._popup_filter = _TopPopupFilter(self)
         cal = self.date_edit.calendarWidget()
         if cal is not None:
-            cal.window().installEventFilter(self._popup_filter)
+            cal.setVerticalHeaderFormat(QCalendarWidget.NoVerticalHeader)
+            cal.setGridVisible(False)
+            cal.setMinimumSize(272, 214)
+            cal_win = cal.window()
+            cal_win.setAutoFillBackground(True)
+            cal_win.installEventFilter(self._popup_filter)
         for combo in (self.hour_combo, self.minute_combo, self.repeat_combo, self.remind_combo):
             combo.view().window().installEventFilter(self._popup_filter)
 
@@ -811,7 +821,7 @@ class TaskComposer(QFrame):
     def _preset_none(self) -> None:
         self.ddl_check.setChecked(False)
 
-    def open_for_create(self) -> None:
+    def open_for_create(self, default_date: Optional[date] = None) -> None:
         """Reset fields for creating a new task and focus the title input."""
         self._editing_task_id = None
         self._existing_subtasks = []
@@ -819,7 +829,10 @@ class TaskComposer(QFrame):
         self.note_input.clear()
         self.subtasks_input.clear()
         self.star_check.setChecked(False)
-        self._set_due_datetime(self._default_due_datetime())
+        if default_date is not None:
+            self._set_due_datetime(datetime(default_date.year, default_date.month, default_date.day, 23, 59))
+        else:
+            self._set_due_datetime(self._default_due_datetime())
         self.repeat_combo.setCurrentIndex(0)
         self.remind_combo.setCurrentIndex(0)
         self._select_tag("blue")
